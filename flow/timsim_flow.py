@@ -26,6 +26,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import math
@@ -36,7 +37,7 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
-from necroflow import DAG, NodeType, Pipeline, command, output
+from necroflow import DAG, Node, Pipeline, command, outputs, shell
 
 
 # ── invalidation: a spec FILE is a dependency, not a string ──────────────────
@@ -114,45 +115,45 @@ def hashes_reference_d(config_key: str):
 
 # ── artifacts ────────────────────────────────────────────────────────────────
 #
-# Each NodeType is a *typed artifact*, not a filename. The type is what lets necroflow check that a
+# Each Node is a *typed artifact*, not a filename. The type is what lets necroflow check that a
 # rule is fed the thing it asked for — the static half of the same discipline `timsim-schema`
 # enforces at runtime. A stage that wants Peptides cannot be handed a Proteome, and the failure is at
 # graph-construction time rather than three stages downstream.
 
 
-class Proteome(NodeType):
+class Proteome(Node):
     """The proteins. STRUCTURE — no amounts; abundance is a quantity and lives on its own axis."""
 
     filename = "proteome.parquet"
     invalidator = hashes_file("proteome_spec")
 
 
-class Peptides(NodeType):
+class Peptides(Node):
     """Distinct peptide sequences. STRUCTURE."""
 
     filename = "peptides.parquet"
 
 
-class Occurrences(NodeType):
+class Occurrences(Node):
     """Where each peptide came from. The protein-inference answer key."""
 
     filename = "peptide_occurrences.parquet"
 
 
-class CleavageSites(NodeType):
+class CleavageSites(Node):
     """Every cleavage boundary. Needed to reconstruct the yield lattice."""
 
     filename = "cleavage_sites.parquet"
 
 
-class Modforms(NodeType):
+class Modforms(Node):
     """Modified species, with the fraction of molecules in each. STRUCTURE."""
 
     filename = "modforms.parquet"
     invalidator = hashes_file("mods_spec")
 
 
-class Modifications(NodeType):
+class Modifications(Node):
     """The modification spec as an artifact — read by BOTH modify and yield, so the two can
     never disagree about an occupancy."""
 
@@ -160,7 +161,7 @@ class Modifications(NodeType):
     invalidator = hashes_file("mods_spec")
 
 
-class Precursors(NodeType):
+class Precursors(Node):
     """The ion layer: m/z, isotope envelopes, charge fractions, ionisation propensity."""
 
     filename = "precursors.parquet"
@@ -174,7 +175,7 @@ class PrecursorsEmpirical(Precursors):
     invalidator = hashes_file("charge_table")
 
 
-class PrecursorCCS(NodeType):
+class PrecursorCCS(Node):
     """Collision cross section per precursor. STRUCTURE — instrument-independent, predicted once.
 
     CCS is a property of the ion; 1/K0 is what an instrument measures from it. Keeping CCS here is
@@ -184,48 +185,48 @@ class PrecursorCCS(NodeType):
     filename = "precursor_ccs.parquet"
 
 
-class PeptideRT(NodeType):
+class PeptideRT(Node):
     """Retention-time index per peptide. STRUCTURE — a hydrophobicity coordinate, gradient-independent,
     predicted once. Mapping it to seconds is a per-run measurement (the RT analog of CCS→1/K0)."""
 
     filename = "peptide_rt.parquet"
 
 
-class Samples(NodeType):
+class Samples(Node):
     """The design: which samples exist, and the mixture that defines them."""
 
     filename = "samples.parquet"
     invalidator = hashes_file("design_spec")
 
 
-class Runs(NodeType):
+class Runs(Node):
     """The runs, and which sample each measures."""
 
     filename = "runs.parquet"
     invalidator = hashes_file("design_spec")
 
 
-class SampleRunMap(NodeType):
+class SampleRunMap(Node):
     """sample -> run. A sample measured twice is two runs, not two samples."""
 
     filename = "sample_run_map.parquet"
     invalidator = hashes_file("design_spec")
 
 
-class ProteinQuantities(NodeType):
+class ProteinQuantities(Node):
     """Protein amounts per sample, in amol. QUANTITY."""
 
     filename = "protein_quantities.parquet"
     invalidator = hashes_file("design_spec")
 
 
-class PeptideQuantities(NodeType):
+class PeptideQuantities(Node):
     """Peptide amounts per sample, in amol. QUANTITY — the digest applied to a mixture."""
 
     filename = "peptide_quantities.parquet"
 
 
-class YieldReport(NodeType):
+class YieldReport(Node):
     """The `timsim-yield --report` accounting: missed-cleavage distribution, truncation/filter loss.
 
     A GUARANTEED co-output — yield always writes it when `--report` is passed, so it can be declared as
@@ -235,7 +236,7 @@ class YieldReport(NodeType):
     filename = "yield_report.toml"
 
 
-class RawData(NodeType):
+class RawData(Node):
     """A Bruker .d — the MEASUREMENT. One per run.
 
     A directory rather than a file: timsim names the `.d` itself from the experiment. The node's
@@ -246,7 +247,7 @@ class RawData(NodeType):
     invalidator = hashes_file("config")
 
 
-class FragmentPredictionInput(NodeType):
+class FragmentPredictionInput(Node):
     """`(precursor_id, [UNIMOD]-annotated sequence, charge)` — the FROZEN input to the fragment model.
     Explicit (not hidden in the prediction rule) so the sequence + charge + MOD ENCODING are cached and
     inspectable: a modified precursor carries its modform's annotated sequence, so it fragments as
@@ -256,7 +257,7 @@ class FragmentPredictionInput(NodeType):
     filename = "fragment_prediction_input.parquet"
 
 
-class FragmentIntensities(NodeType):
+class FragmentIntensities(Node):
     """Predicted fragment intensities — MEASUREMENT, and the instrument-DEPENDENT artifact. The
     fragment model (local timsTOF vs koina Orbitrap-HCD) is a node config value, so a different model
     is a different node; the materialised artifact is the auditable boundary for a network predictor."""
@@ -264,14 +265,14 @@ class FragmentIntensities(NodeType):
     filename = "fragment_intensities"
 
 
-class IonSpectra(NodeType):
+class IonSpectra(Node):
     """Instrument-independent MS1 isotopes + MS2 fragment spectra as `(m/z, intensity)`. One node bakes
     both (MS2 depends on the fragment model, MS1 does not — a later split can share MS1)."""
 
     filename = "ion_spectra"
 
 
-class ThermoRawData(NodeType):
+class ThermoRawData(Node):
     """A Thermo `.raw` — the MEASUREMENT for a NO-IMS instrument (Orbitrap / Astral), authored into a
     real template. A DISTINCT type from Bruker [`RawData`] (`.d`) so a wrong-consumer is a type error.
     Restages when the template file changes."""
@@ -280,14 +281,14 @@ class ThermoRawData(NodeType):
     invalidator = hashes_file("template")
 
 
-class ThermoTruth(NodeType):
+class ThermoTruth(Node):
     """The per-precursor answer key — a co-output of the render, so it is cached and invalidated EXACTLY
     with its `.raw` (never a drifting sidecar). A future search/score node consumes this by type."""
 
     filename = "truth.parquet"
 
 
-class ThermoRunManifest(NodeType):
+class ThermoRunManifest(Node):
     """The auditable boundary for a render: renderer identity + version, template identity, fragment
     model, acquisition method, content-addressed input paths, and the render's own counts. Co-emitted
     with the `.raw` so a run is reproducible after the fact."""
@@ -295,7 +296,7 @@ class ThermoRunManifest(NodeType):
     filename = "manifest.json"
 
 
-class BrukerRawDataV2(NodeType):
+class BrukerRawDataV2(Node):
     """A Bruker `.d` authored by the LEAN v2 projector (`timsim-render`) — the streaming, imspy-free render
     that places the same instrument-independent `ion_spectra` onto a reference `.d`'s acquisition grid. A
     DISTINCT type from the v1 [`RawData`] (`.d` via the monolithic `timsim` config seam): the v2 render is
@@ -307,7 +308,7 @@ class BrukerRawDataV2(NodeType):
     invalidator = hashes_reference_d("reference_d")
 
 
-class BrukerTruthV2(NodeType):
+class BrukerTruthV2(Node):
     """The per-precursor DIA answer key co-emitted with the lean Bruker `.d` — the SAME 8-column schema as
     [`ThermoTruth`] (precursor_id, peptide_id, charge, mz, rt_seconds, abundance, has_ms2, in_any_window),
     so the instrument-agnostic `timsim_eval` score node consumes it unchanged. A co-output of the render,
@@ -316,7 +317,7 @@ class BrukerTruthV2(NodeType):
     filename = "truth.parquet"
 
 
-class BrukerDdaData(NodeType):
+class BrukerDdaData(Node):
     """A Bruker DDA-PASEF `.d` authored by `timsim-render --dda`: MS1 surveys + top-N precursor selection
     with dynamic exclusion + band-limited MS2. A DISTINCT type from the DIA [`BrukerRawDataV2`] so a
     wrong-consumer is a type error (DDA is searched by Sage, DIA by DiaNN). Restages on the reference `.d`."""
@@ -325,7 +326,7 @@ class BrukerDdaData(NodeType):
     invalidator = hashes_reference_d("reference_d")
 
 
-class DdaTruth(NodeType):
+class DdaTruth(Node):
     """The DDA answer key co-emitted with the `.d` (`--dda-truth`) — one row per SELECTION EVENT, tying
     each MS2 to the true precursor (ms2_frame, scan_begin/end, tdf_precursor_id, precursor_id, peptide_id,
     charge, mono_mz, rt_seconds, …). The `timsim_eval` DDA scorer maps Sage's `scannr` to `tdf_precursor_id`
@@ -334,14 +335,14 @@ class DdaTruth(NodeType):
     filename = "dda_truth.parquet"
 
 
-class SageReport(NodeType):
+class SageReport(Node):
     """A Sage database search of a DDA `.d` — the SEARCH half of the DDA phase 2. A directory node (Sage
     writes `results.sage.tsv` + quant alongside). Restages when the search FASTA changes."""
 
     filename = "sage"
 
 
-class SciexMzmlData(NodeType):
+class SciexMzmlData(Node):
     """A SCIEX ZenoTOF SWATH run authored into open **mzML** by the LEAN v2 projector
     (`timsim-render-sciex`) — feature space → synthesised SWATH schedule → mzML via `timsim-core`'s
     mzdata writer, imspy-free and with NO `.wiff`/`sciexwiff` dependency. A single mzML FILE (not the v1
@@ -351,7 +352,7 @@ class SciexMzmlData(NodeType):
     filename = "sciex.mzML"
 
 
-class SciexTruthV2(NodeType):
+class SciexTruthV2(Node):
     """The per-precursor SWATH answer key co-emitted with the lean SCIEX mzML — the SAME 8-column schema
     as [`ThermoTruth`]/[`BrukerTruthV2`], so the instrument-agnostic `timsim_eval` scorer consumes it
     unchanged. Cached and invalidated with its mzML."""
@@ -359,7 +360,7 @@ class SciexTruthV2(NodeType):
     filename = "truth.parquet"
 
 
-class RunProvenance(NodeType):
+class RunProvenance(Node):
     """An mzprov signature over one rendered run, declaring it TimSim-simulated. A LEAF beside the render:
     the node links to the render's output and writes the signature next to the link, so the render's own
     bytes (and content hash) never change and toggling `--no-sign` re-renders nothing. `mzprov verify
@@ -368,7 +369,7 @@ class RunProvenance(NodeType):
     filename = "data.provenance.json"
 
 
-class DiannReport(NodeType):
+class DiannReport(Node):
     """A DiaNN library-free search of the rendered `.raw` — the SEARCH half of phase 2. A directory node
     (DiaNN emits report.parquet + stats + the predicted lib alongside). Restages when the search FASTA
     changes; the `.raw` it searches is an input node, so a different render is a different search."""
@@ -377,7 +378,7 @@ class DiannReport(NodeType):
     invalidator = hashes_file("search_fasta")
 
 
-class ScoreMetrics(NodeType):
+class ScoreMetrics(Node):
     """The SCORE half of phase 2: the DiaNN report scored against the render's answer key — hierarchical
     recall (all → present → in-window → has-frags → detectable), FDP, and a recall-vs-abundance-decile
     curve. This is the number the whole simulate→search→score run exists to produce, content-addressed
@@ -509,14 +510,27 @@ def _stamp(template: str) -> str:
     return f"{template}  # tools:{ids}"
 
 
-_necroflow_command = command
+def _recipe(template: str):
+    """Bind a rule's stamped command template to it as the `recipe` INPUT.
 
+    necroflow >= 0.0.9 hashes a rule's *body source*, not the shell string it registers, so the
+    `# tools:` stamp above -- and every module-level value baked into a template (`BIN`, `DIANN`,
+    `SAGE`, `_RENDER_HEAD`, ...) -- would silently drop out of the fingerprint: a rebuilt binary or a
+    new DiaNN release would cache-hit the stale artifacts again. Passing the full stamped template as
+    a declared input puts it back into call identity, exactly what the old `@command(template)` hashed.
+    Each rule's body runs `shell(recipe)`; call sites are unchanged."""
+    stamped = _stamp(template)
 
-def command(template, **kwargs):  # noqa: F811 — deliberate shadow of the necroflow import
-    """`necroflow.command`, with tool identity folded into the command template."""
-    if isinstance(template, str):
-        template = _stamp(template)
-    return _necroflow_command(template, **kwargs)
+    def bind(rule):
+        @functools.wraps(rule)
+        def call(*args, **kwargs):
+            return rule(*args, recipe=stamped, **kwargs)
+
+        call.rule = rule
+        call.recipe = stamped
+        return call
+
+    return bind
 
 
 # Noise is passed to the render as INDIVIDUAL value placeholders (see the render nodes) — never as one
@@ -547,13 +561,12 @@ def _a2_kwargs(cfg) -> dict:
 SIGN_SCRIPT = Path(__file__).resolve().parent / "sign_output.py"
 
 
-@command(
+@_recipe(
     f"python {SIGN_SCRIPT} --artifact {{artifact}} --kind {{kind}} --truth {{truth}} "
     "--sidecar {provenance} --experiment-name {sample_id} --tool-version {tool_version} "
-    "--config-json {config_json} --key {sign_key}",
-    threads=1,
-    ram="2Gi",
+    "--config-json {config_json} --key {sign_key}"
 )
+@command(threads=1, ram="2Gi")
 def sign(
     artifact: BrukerRawDataV2 | BrukerDdaData | ThermoRawData | SciexMzmlData,
     truth: BrukerTruthV2 | DdaTruth | ThermoTruth | SciexTruthV2,
@@ -561,12 +574,13 @@ def sign(
     sample_id: str,
     tool_version: str,
     config_json: str,
-    sign_key: str,
+    sign_key: str, recipe: str = "",
 ):
     """PROVENANCE: sign the rendered run with mzprov (TimSim self-disclosure, as v1 does by default). The
     signed configuration is the run's full cfg plus the answer key's SHA-256; the renderer is identified by
     binary name and content hash, since the v2 binaries expose no --version."""
-    provenance = output(RunProvenance)
+    provenance = outputs(RunProvenance)
+    shell(recipe)
     return provenance
 
 
@@ -656,8 +670,11 @@ def do_render(cfg, sample_id, P, control=False):
     return render(P, *inputs, **common)  # noiseless / A1 (no control)
 
 
-@command(f"{BIN}/timsim-proteome --spec {{proteome_spec}} --out {{proteome}}")
-def proteome(proteome_spec: str):
+@_recipe(
+    f"{BIN}/timsim-proteome --spec {{proteome_spec}} --out {{proteome}}"
+)
+@command
+def proteome(proteome_spec: str, recipe: str = ""):
     """FASTAs -> proteins. STRUCTURE.
 
     Takes a multi-source spec rather than one FASTA, because that is what a real experiment is: HYE
@@ -665,7 +682,8 @@ def proteome(proteome_spec: str):
     "HUMAN"/"YEAST"/"ECOLI" in the FASTA header, and peptides shared between two organisms silently
     become "Unknown" and get dropped.
     """
-    proteome = output(Proteome)
+    proteome = outputs(Proteome)
+    shell(recipe)
     return proteome
 
 
@@ -676,32 +694,40 @@ _DIGEST_HEAD = (
 )
 
 
-@command(_DIGEST_HEAD + "--max-peptides {max_peptides} --seed {seed}")
+@_recipe(
+    _DIGEST_HEAD + "--max-peptides {max_peptides} --seed {seed}"
+)
+@command
 def digest(proteome: Proteome, max_missed_cleavages: int, min_length: int, max_length: int,
-           max_peptides: int, seed: int):
+           max_peptides: int, seed: int, recipe: str = ""):
     """Proteins -> peptides. STRUCTURE, so it is computed once for every sample in the design.
 
     Three co-outputs of one call: they are one computation and necroflow treats them as such.
     `max_peptides=0` keeps the full analytic digest; a positive value samples that many (seeded) for a
     tractable run on a large proteome while keeping the full FASTA as the search space.
     """
-    peptides = output(Peptides)
-    occurrences = output(Occurrences)
-    cleavage_sites = output(CleavageSites)
+    peptides = outputs(Peptides)
+    occurrences = outputs(Occurrences)
+    cleavage_sites = outputs(CleavageSites)
+    shell(recipe)
     return peptides, occurrences, cleavage_sites
 
 
-@command(_DIGEST_HEAD + "--max-peptides-per-organism {max_peptides_per_organism} --seed {seed}")
+@_recipe(
+    _DIGEST_HEAD + "--max-peptides-per-organism {max_peptides_per_organism} --seed {seed}"
+)
+@command
 def digest_per_organism(proteome: Proteome, max_missed_cleavages: int, min_length: int, max_length: int,
-                        max_peptides_per_organism: str, seed: int):
+                        max_peptides_per_organism: str, seed: int, recipe: str = ""):
     """`digest` with the seeded sample drawn PER ORGANISM (`ORG=N,...`, timsim-digest
     `--max-peptides-per-organism`): v1's HYE dataset sampled each FASTA on its own and pooled them,
     whereas one global sample hands the largest proteome most of the peptides. A node variant rather
     than a flag on `digest`, because a template cannot include a flag conditionally and `digest`'s
     command (so every existing digest fingerprint) must not move."""
-    peptides = output(Peptides)
-    occurrences = output(Occurrences)
-    cleavage_sites = output(CleavageSites)
+    peptides = outputs(Peptides)
+    occurrences = outputs(Occurrences)
+    cleavage_sites = outputs(CleavageSites)
+    shell(recipe)
     return peptides, occurrences, cleavage_sites
 
 
@@ -715,22 +741,24 @@ def do_digest(P, cfg):
     return digest(P, P.proteome, max_peptides=cfg.max_peptides, **common)
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-modify --peptides {{peptides}} --mods {{mods_spec}} "
     "--out-modforms {modforms} --out-modifications {modifications} --floor {floor}"
 )
-def modify(peptides: Peptides, mods_spec: str, floor: float):
+@command
+def modify(peptides: Peptides, mods_spec: str, floor: float, recipe: str = ""):
     """Peptides -> modforms, driven by per-site OCCUPANCY rather than variable-mod combinatorics.
 
     Emits the modification spec alongside the modforms, because `yield` needs the same occupancies to
     know which cleavage sites are blocked. One artifact, two consumers, no flag to disagree about.
     """
-    modforms = output(Modforms)
-    modifications = output(Modifications)
+    modforms = outputs(Modforms)
+    modifications = outputs(Modifications)
+    shell(recipe)
     return modforms, modifications
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-precursors --peptides {{peptides}} --modforms {{modforms}} "
     "--out {precursors} --charge-model {charge_model} --seed {seed} "
     # v1 drops charge states below a share of the charged mass (its dia-PASEF config uses 0.25);
@@ -748,33 +776,37 @@ def modify(peptides: Peptides, mods_spec: str, floor: float):
     "--flyability {flyability} --flyability-median {flyability_median} "
     "--flyability-sigma {flyability_sigma}"
 )
+@command
 def precursors(peptides: Peptides, modforms: Modforms, charge_model: str, seed: int,
                min_charge_contrib: float = 0.0,
                flyability: str = "lognormal", flyability_median: float = 1e-2,
-               flyability_sigma: float = 1.0):
+               flyability_sigma: float = 1.0, recipe: str = ""):
     """Modforms -> ions. STRUCTURE: m/z and isotope envelopes are properties of the molecule, so
     they are shared by every sample too."""
-    precursors = output(Precursors)
+    precursors = outputs(Precursors)
+    shell(recipe)
     return precursors
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-precursors --peptides {{peptides}} --modforms {{modforms}} "
     "--out {precursors} --charge-model empirical --charge-table {charge_table} --seed {seed} "
     "--min-charge-contrib {min_charge_contrib} "
     "--flyability {flyability} --flyability-median {flyability_median} "
     "--flyability-sigma {flyability_sigma}"
 )
+@command
 def precursors_empirical(peptides: Peptides, modforms: Modforms, charge_table: str, seed: int,
                          min_charge_contrib: float = 0.0,
                          flyability: str = "lognormal", flyability_median: float = 1e-2,
-                         flyability_sigma: float = 1.0):
+                         flyability_sigma: float = 1.0, recipe: str = ""):
     """`precursors` with the EMPIRICAL charge model: each peptide's charge shares are resampled from a
     reference table (`timsim_cli::charge_table`) — how a published v1 dataset's charge mix is
     reproduced. The table is a file dependency: `PrecursorsEmpirical` hashes its content, so an edit in
     place invalidates the node; `build_cfg` resolves the path, so a relative spelling cannot alias two
     different files across working directories."""
-    precursors = output(PrecursorsEmpirical)
+    precursors = outputs(PrecursorsEmpirical)
+    shell(recipe)
     return precursors
 
 
@@ -790,55 +822,63 @@ def do_precursors(P, cfg):
 # ram: MEASURED, not guessed — 4.4 GB peak on a full-proteome HeLa run (9,010,877 precursors,
 # 2026-08-01) after the chunked-tokenizer fix. Before that fix this stage peaked at 24.9 GB and was
 # SIGKILLed. See the note above `fragments` on why these declarations matter.
-@command(
-    "timsim-ccs --precursors {precursors} --peptides {peptides} --out {precursor_ccs}",
-    ram="6Gi",
+@_recipe(
+    "timsim-ccs --precursors {precursors} --peptides {peptides} --out {precursor_ccs}"
 )
-def ccs(precursors: Precursors, peptides: Peptides):
+@command(ram="6Gi")
+def ccs(precursors: Precursors, peptides: Peptides, recipe: str = ""):
     """Precursors -> CCS. STRUCTURE, and the one Python tool in the structure axis (the deep model
     is the standing exception). Runs once on the full precursor space and is shared by every sample
     and every simulated instrument."""
-    precursor_ccs = output(PrecursorCCS)
+    precursor_ccs = outputs(PrecursorCCS)
+    shell(recipe)
     return precursor_ccs
 
 
-@command("timsim-rt --peptides {peptides} --out {peptide_rt}")
-def rt(peptides: Peptides):
+@_recipe(
+    "timsim-rt --peptides {peptides} --out {peptide_rt}"
+)
+@command
+def rt(peptides: Peptides, recipe: str = ""):
     """Peptides -> RT index. STRUCTURE; deep model (Chronologer by default). Shared across every
     sample and every gradient."""
-    peptide_rt = output(PeptideRT)
+    peptide_rt = outputs(PeptideRT)
+    shell(recipe)
     return peptide_rt
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-design --proteome {{proteome}} --spec {{design_spec}} "
     "--out-samples {samples} --out-runs {runs} --out-sample-run-map {sample_run_map} "
     "--out-protein-quantities {protein_quantities}"
 )
-def design(proteome: Proteome, design_spec: str):
+@command
+def design(proteome: Proteome, design_spec: str, recipe: str = ""):
     """The mixture. QUANTITY — this is where an A/B experiment is *declared* rather than recovered
     from a filename afterwards."""
-    samples = output(Samples)
-    runs = output(Runs)
-    sample_run_map = output(SampleRunMap)
-    protein_quantities = output(ProteinQuantities)
+    samples = outputs(Samples)
+    runs = outputs(Runs)
+    sample_run_map = outputs(SampleRunMap)
+    protein_quantities = outputs(ProteinQuantities)
+    shell(recipe)
     return samples, runs, sample_run_map, protein_quantities
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-yield --proteome {{proteome}} --occurrences {{occurrences}} "
     "--cleavage-sites {cleavage_sites} --protein-quantities {protein_quantities} "
     "--modifications {modifications} "
     "--digestion-efficiency {digestion_efficiency} --out {peptide_quantities} "
     "--report {yield_report}"
 )
+@command
 def peptide_yield(
     proteome: Proteome,
     occurrences: Occurrences,
     cleavage_sites: CleavageSites,
     protein_quantities: ProteinQuantities,
     modifications: Modifications,
-    digestion_efficiency: float,
+    digestion_efficiency: float, recipe: str = "",
 ):
     """Structure x mixture -> peptide amounts. QUANTITY: cheap, and re-run whenever the design
     changes without touching the digest.
@@ -846,25 +886,20 @@ def peptide_yield(
     Takes `modifications` so a blocking mod (acetyl-K, GG-K, TMT-K) actually stops the protease —
     the missed cleavage it forces is how the experiment localises the site.
     """
-    peptide_quantities = output(PeptideQuantities)
-    yield_report = output(YieldReport)
+    peptide_quantities = outputs(PeptideQuantities)
+    yield_report = outputs(YieldReport)
+    shell(recipe)
     return peptide_quantities, yield_report
 
 
-@command(
+@_recipe(
     "mkdir -p {raw} && timsim {config} --save-path {raw} "
     "--v2-proteome {proteome} --v2-peptides {peptides} --v2-occurrences {occurrences} "
     "--v2-peptide-quantities {peptide_quantities} --v2-precursors {precursors} "
     "--v2-ccs {precursor_ccs} --v2-rt {peptide_rt} "
-    "--v2-sample {sample_id} --seed {seed}",
-    # Declared, because it was learned the hard way: the adapter loads the whole precursor table
-    # into pandas, and a PTM-enriched design makes that table enormous — a phospho occupancy of 0.30
-    # produced a **3.1 GB** precursors.parquet. Two of these ran in parallel and the kernel killed
-    # one (exit 137). The blow-up is real chemistry (an enrichment genuinely has that many species),
-    # so the answer is to tell the scheduler the truth about the cost rather than to hide it.
-    threads=2,
-    ram="8Gi",
+    "--v2-sample {sample_id} --seed {seed}"
 )
+@command(threads=2, ram="8Gi")
 def simulate(
     proteome: Proteome,
     peptides: Peptides,
@@ -875,14 +910,15 @@ def simulate(
     peptide_rt: PeptideRT,
     config: str,
     sample_id: str,
-    seed: int,
+    seed: int, recipe: str = "",
 ):
     """MEASUREMENT: v1's LC, ion mobility, fragmentation and acquisition, driven from v2 artifacts.
 
     This is the strangler seam. One node per sample, and the only thing that changes between them is
     `sample_id` — so this fans out N ways while everything above it is computed once.
     """
-    raw = output(RawData)
+    raw = outputs(RawData)
+    shell(recipe)
     return raw
 
 
@@ -892,16 +928,18 @@ def simulate(
 # fan-out over (template, frag_model) with the feature space computed once.
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-frag-input --precursors {{precursors}} --peptides {{peptides}} "
     "--modforms {modforms} --modifications {modifications} --out {fragment_prediction_input}"
 )
-def frag_input(precursors: Precursors, peptides: Peptides, modforms: Modforms, modifications: Modifications):
+@command
+def frag_input(precursors: Precursors, peptides: Peptides, modforms: Modforms, modifications: Modifications, recipe: str = ""):
     """Precursors + modforms -> the frozen fragment-prediction input: `(precursor_id, [UNIMOD]-annotated
     sequence, charge)`. STRUCTURE (no CE/model), so it is shared by every fragment model. Annotates each
     precursor's modform, so a MODIFIED precursor fragments as modified — this is the correctness fix over
     the old bare-sequence join, which predicted every modform identically."""
-    fragment_prediction_input = output(FragmentPredictionInput)
+    fragment_prediction_input = outputs(FragmentPredictionInput)
+    shell(recipe)
     return fragment_prediction_input
 
 
@@ -913,16 +951,17 @@ def frag_input(precursors: Precursors, peptides: Peptides, modforms: Modforms, m
 # PhantomBENCH/simulations/v2/work/nodes/spectra/2a6187cf*/PROVENANCE-NOTE.md. Declaring real numbers
 # is what stops the scheduler co-locating two stages that cannot both fit.
 # NOTE: the historical note "streamed to ~1 GB" is wrong at this scale; treat 16Gi as the floor.
-@command(
+@_recipe(
     "timsim-fragments --precursors {fragment_prediction_input} "
-    "--collision-energy {collision_energy} --model {frag_model} --out {fragment_intensities}",
-    ram="16Gi",
+    "--collision-energy {collision_energy} --model {frag_model} --out {fragment_intensities}"
 )
-def fragments(fragment_prediction_input: FragmentPredictionInput, collision_energy: float, frag_model: str):
+@command(ram="16Gi")
+def fragments(fragment_prediction_input: FragmentPredictionInput, collision_energy: float, frag_model: str, recipe: str = ""):
     """Annotated input -> predicted fragment intensities. MEASUREMENT, instrument-DEPENDENT: `frag_model`
     is "" (local timsTOF) or "koina:Prosit_2020_intensity_HCD" (Orbitrap-HCD), a config value — so the
     timsTOF-vs-HCD split is exactly two nodes and N renders sharing a model predict fragments once."""
-    fragment_intensities = output(FragmentIntensities)
+    fragment_intensities = outputs(FragmentIntensities)
+    shell(recipe)
     return fragment_intensities
 
 
@@ -930,25 +969,26 @@ def fragments(fragment_prediction_input: FragmentPredictionInput, collision_ener
 # implementation (timsim-cli bb56ff2). The PREVIOUS implementation held the precursor->fragment map,
 # every generated spectrum, and the Arrow copy simultaneously and peaked at 24.4 GB on the same input
 # — do not restore a value sized for that version.
-@command(
+@_recipe(
     f"{BIN}/timsim-spectra --precursors {{precursors}} --peptides {{peptides}} "
     "--modforms {modforms} --modifications {modifications} "
-    "--fragment-intensities {fragment_intensities} --out {ion_spectra}",
-    ram="6Gi",
+    "--fragment-intensities {fragment_intensities} --out {ion_spectra}"
 )
+@command(ram="6Gi")
 def spectra(
     precursors: Precursors,
     peptides: Peptides,
     modforms: Modforms,
     modifications: Modifications,
-    fragment_intensities: FragmentIntensities,
+    fragment_intensities: FragmentIntensities, recipe: str = "",
 ):
     """Precursors + fragments -> instrument-independent MS1 isotope + MS2 fragment spectra."""
-    ion_spectra = output(IonSpectra)
+    ion_spectra = outputs(IonSpectra)
+    shell(recipe)
     return ion_spectra
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-render-thermo --precursors {{precursors}} "
     "--peptide-rt {peptide_rt} --ion-spectra {ion_spectra} --peptide-quantities {peptide_quantities} "
     "--sample {sample_id} --template {template} --intensity-scale {intensity_scale} "
@@ -969,10 +1009,9 @@ def spectra(
     "--min-peak-intensity {min_peak_intensity} "
     "--min-peak-intensity-ms2 {min_peak_intensity_ms2} "
     "--template-ms1-median {template_ms1_median} "
-    "--out {data_raw} --thermo-truth {truth} --manifest {manifest}",
-    threads=2,
-    ram="8Gi",
+    "--out {data_raw} --thermo-truth {truth} --manifest {manifest}"
 )
+@command(threads=2, ram="8Gi")
 def render_thermo(
     precursors: Precursors,
     peptide_rt: PeptideRT,
@@ -986,15 +1025,16 @@ def render_thermo(
     collision_energy: float,
     min_peak_intensity: float = 0.0,
     min_peak_intensity_ms2: float = 0.0,
-    template_ms1_median: float = 0.0,
+    template_ms1_median: float = 0.0, recipe: str = "",
 ):
     """MEASUREMENT: author the feature space into a real Thermo `.raw` template (no-IMS). One node per
     sample (via `peptide_quantities` + `sample_id`); restages when the template changes. Three co-outputs
     of one command: the `.raw`, its answer key, and a durable run manifest — one computation, so the
     answer key and audit trail can never drift from the data."""
-    data_raw = output(ThermoRawData)
-    truth = output(ThermoTruth)
-    manifest = output(ThermoRunManifest)
+    data_raw = outputs(ThermoRawData)
+    truth = outputs(ThermoTruth)
+    manifest = outputs(ThermoRunManifest)
+    shell(recipe)
     return data_raw, truth, manifest
 
 
@@ -1059,7 +1099,10 @@ _RENDER_A2 = (
 _RENDER_TAIL = " --out {raw} --truth {truth}"
 
 
-@command(_RENDER_HEAD + _RENDER_TAIL, threads=2, ram="8Gi")
+@_recipe(
+    _RENDER_HEAD + _RENDER_TAIL
+)
+@command(threads=2, ram="8Gi")
 def render(
     precursors: Precursors, peptide_rt: PeptideRT, ion_spectra: IonSpectra, precursor_ccs: PrecursorCCS,
     peptide_quantities: PeptideQuantities, reference_d: str, sample_id: str, intensity_scale: float,
@@ -1072,17 +1115,21 @@ def render(
     legacy_rt_sigma_mean: float = 1.5, legacy_rt_sigma_var: float = 0.3,
     legacy_rt_lambda_mean: float = 0.3, legacy_rt_lambda_var: float = 0.1,
     min_peak_intensity: int = 0, ms2_gain: float = 1.0,
-    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak",
+    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak", recipe: str = "",
 ):
     """MEASUREMENT (Bruker): the lean v2 projector places `ion_spectra` onto the reference `.d`'s DIA grid.
     A1 signal-m/z noise is always wired (`--noise-mz-ppm/-frag-ppm`; 0 = off, byte-identical). One node per
     sample; co-emits the per-precursor answer key (`--truth`)."""
-    raw = output(BrukerRawDataV2)
-    truth = output(BrukerTruthV2)
+    raw = outputs(BrukerRawDataV2)
+    truth = outputs(BrukerTruthV2)
+    shell(recipe)
     return raw, truth
 
 
-@command(_RENDER_HEAD + _RENDER_A2 + _RENDER_TAIL, threads=2, ram="8Gi")
+@_recipe(
+    _RENDER_HEAD + _RENDER_A2 + _RENDER_TAIL
+)
+@command(threads=2, ram="8Gi")
 def render_a2(
     precursors: Precursors, peptide_rt: PeptideRT, ion_spectra: IonSpectra, precursor_ccs: PrecursorCCS,
     peptide_quantities: PeptideQuantities, reference_d: str, sample_id: str, intensity_scale: float,
@@ -1097,15 +1144,19 @@ def render_a2(
     legacy_rt_sigma_mean: float = 1.5, legacy_rt_sigma_var: float = 0.3,
     legacy_rt_lambda_mean: float = 0.3, legacy_rt_lambda_var: float = 0.1,
     min_peak_intensity: int = 0, ms2_gain: float = 1.0,
-    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak",
+    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak", recipe: str = "",
 ):
     """render + A2 real-data background sampled from the reference `.d` (the v1 DIA recipe with A1)."""
-    raw = output(BrukerRawDataV2)
-    truth = output(BrukerTruthV2)
+    raw = outputs(BrukerRawDataV2)
+    truth = outputs(BrukerTruthV2)
+    shell(recipe)
     return raw, truth
 
 
-@command(_RENDER_HEAD + _RENDER_A2 + " --noise-only" + _RENDER_TAIL, threads=2, ram="8Gi")
+@_recipe(
+    _RENDER_HEAD + _RENDER_A2 + " --noise-only" + _RENDER_TAIL
+)
+@command(threads=2, ram="8Gi")
 def render_a2_control(
     precursors: Precursors, peptide_rt: PeptideRT, ion_spectra: IonSpectra, precursor_ccs: PrecursorCCS,
     peptide_quantities: PeptideQuantities, reference_d: str, sample_id: str, intensity_scale: float,
@@ -1120,16 +1171,20 @@ def render_a2_control(
     legacy_rt_sigma_mean: float = 1.5, legacy_rt_sigma_var: float = 0.3,
     legacy_rt_lambda_mean: float = 0.3, legacy_rt_lambda_var: float = 0.1,
     min_peak_intensity: int = 0, ms2_gain: float = 1.0,
-    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak",
+    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak", recipe: str = "",
 ):
     """A2 background-ONLY control (`--noise-only`): the real-data background alone, same seed — searched, its
     IDs subtracted from FDP (score_bruker_bg)."""
-    raw = output(BrukerRawDataV2)
-    truth = output(BrukerTruthV2)
+    raw = outputs(BrukerRawDataV2)
+    truth = outputs(BrukerTruthV2)
+    shell(recipe)
     return raw, truth
 
 
-@command(_RENDER_HEAD + " --spike-into {spike_into}" + _RENDER_TAIL, threads=2, ram="8Gi")
+@_recipe(
+    _RENDER_HEAD + " --spike-into {spike_into}" + _RENDER_TAIL
+)
+@command(threads=2, ram="8Gi")
 def render_spike(
     precursors: Precursors, peptide_rt: PeptideRT, ion_spectra: IonSpectra, precursor_ccs: PrecursorCCS,
     peptide_quantities: PeptideQuantities, reference_d: str, sample_id: str, intensity_scale: float,
@@ -1142,15 +1197,19 @@ def render_spike(
     legacy_rt_sigma_mean: float = 1.5, legacy_rt_sigma_var: float = 0.3,
     legacy_rt_lambda_mean: float = 0.3, legacy_rt_lambda_var: float = 0.1,
     min_peak_intensity: int = 0, ms2_gain: float = 1.0,
-    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak",
+    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak", recipe: str = "",
 ):
     """Spike-into-real: overlay the synthetic signal additively onto a real `.d` (`--spike-into`)."""
-    raw = output(BrukerRawDataV2)
-    truth = output(BrukerTruthV2)
+    raw = outputs(BrukerRawDataV2)
+    truth = outputs(BrukerTruthV2)
+    shell(recipe)
     return raw, truth
 
 
-@command(_RENDER_HEAD + " --spike-into {spike_into} --noise-only" + _RENDER_TAIL, threads=2, ram="8Gi")
+@_recipe(
+    _RENDER_HEAD + " --spike-into {spike_into} --noise-only" + _RENDER_TAIL
+)
+@command(threads=2, ram="8Gi")
 def render_spike_control(
     precursors: Precursors, peptide_rt: PeptideRT, ion_spectra: IonSpectra, precursor_ccs: PrecursorCCS,
     peptide_quantities: PeptideQuantities, reference_d: str, sample_id: str, intensity_scale: float,
@@ -1163,12 +1222,13 @@ def render_spike_control(
     legacy_rt_sigma_mean: float = 1.5, legacy_rt_sigma_var: float = 0.3,
     legacy_rt_lambda_mean: float = 0.3, legacy_rt_lambda_var: float = 0.1,
     min_peak_intensity: int = 0, ms2_gain: float = 1.0,
-    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak",
+    noise_mz_uniform: str = "false", noise_mz_draw: str = "per-peak", recipe: str = "",
 ):
     """Spike background control (`--spike-into X --noise-only`): a re-encoded copy of X, no synthetic —
     searched, its IDs subtracted from FDP."""
-    raw = output(BrukerRawDataV2)
-    truth = output(BrukerTruthV2)
+    raw = outputs(BrukerRawDataV2)
+    truth = outputs(BrukerTruthV2)
+    shell(recipe)
     return raw, truth
 
 
@@ -1178,7 +1238,7 @@ def render_spike_control(
 # exclusion + band-limited MS2, and co-emits a per-SELECTION-EVENT answer key.
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-render --dda --precursors {{precursors}} --peptide-rt {{peptide_rt}} "
     "--ion-spectra {ion_spectra} --precursor-ccs {precursor_ccs} --peptide-quantities {peptide_quantities} "
     "--sample {sample_id} --reference-d {reference_d} --intensity-scale {intensity_scale} "
@@ -1190,10 +1250,9 @@ def render_spike_control(
     "--legacy-rt-sigma-mean {legacy_rt_sigma_mean} --legacy-rt-sigma-var {legacy_rt_sigma_var} "
     "--legacy-rt-lambda-mean {legacy_rt_lambda_mean} --legacy-rt-lambda-var {legacy_rt_lambda_var} "
     "--precursors-every {precursors_every} --max-precursors {max_precursors} --exclusion-width {exclusion_width} "
-    "--out {raw} --dda-truth {truth}",
-    threads=2,
-    ram="8Gi",
+    "--out {raw} --dda-truth {truth}"
 )
+@command(threads=2, ram="8Gi")
 def render_dda(
     precursors: Precursors,
     peptide_rt: PeptideRT,
@@ -1209,14 +1268,15 @@ def render_dda(
     peak_shape: str = "per-peptide", cycle_seconds: float = 0.0,
     mobility_std_target: float = 0.009, n_sigma: float = 3.0,
     legacy_rt_sigma_mean: float = 1.5, legacy_rt_sigma_var: float = 0.3,
-    legacy_rt_lambda_mean: float = 0.3, legacy_rt_lambda_var: float = 0.1,
+    legacy_rt_lambda_mean: float = 0.3, legacy_rt_lambda_var: float = 0.1, recipe: str = "",
 ):
     """MEASUREMENT (Bruker DDA-PASEF): MS1 surveys every `precursors_every` frames, top-N (`max_precursors`)
     precursor selection with `exclusion_width`-frame dynamic exclusion, band-limited MS2 on the reference's
     scan geometry. Co-emits `--dda-truth` (one row per selection event) so a Sage search of the `.d` scores
     against exactly the precursors DDA fragmented. Restages when the reference `.d` changes."""
-    raw = output(BrukerDdaData)
-    truth = output(DdaTruth)
+    raw = outputs(BrukerDdaData)
+    truth = outputs(DdaTruth)
+    shell(recipe)
     return raw, truth
 
 
@@ -1227,16 +1287,15 @@ def render_dda(
 # `sciexwiff`/`sciex-io` (legally clean; native `.wiff` is a separate rustims-local satellite).
 
 
-@command(
+@_recipe(
     f"{BIN}/timsim-render-sciex --precursors {{precursors}} --peptide-rt {{peptide_rt}} "
     "--ion-spectra {ion_spectra} --peptide-quantities {peptide_quantities} --sample {sample_id} "
     "--gradient-length-s {gradient_length_s} --cycle-time-s {cycle_time_s} "
     "--mz-min {mz_min} --mz-max {mz_max} --window-width {window_width} "
     "--collision-energy {collision_energy} --intensity-scale {intensity_scale} "
-    "--frag-model {frag_model} --out {mzml} --truth {truth}",
-    threads=2,
-    ram="8Gi",
+    "--frag-model {frag_model} --out {mzml} --truth {truth}"
 )
+@command(threads=2, ram="8Gi")
 def render_sciex(
     precursors: Precursors,
     peptide_rt: PeptideRT,
@@ -1250,31 +1309,31 @@ def render_sciex(
     window_width: float,
     collision_energy: float,
     intensity_scale: float,
-    frag_model: str,
+    frag_model: str, recipe: str = "",
 ):
     """MEASUREMENT (SCIEX ZenoTOF SWATH, no-IMS): the lean v2 projector places the instrument-independent
     `ion_spectra` onto a synthesised fixed-width SWATH schedule and writes open **mzML** — imspy-free, no
     `.wiff`. One node per sample (via `peptide_quantities` + `sample_id`); the SWATH params are in the
     command so the fingerprint covers them (no template file). Co-emits the per-precursor answer key
     (`--truth`) so a DiaNN search of the mzML closes search→score like the Thermo/Bruker paths."""
-    mzml = output(SciexMzmlData)
-    truth = output(SciexTruthV2)
+    mzml = outputs(SciexMzmlData)
+    truth = outputs(SciexTruthV2)
+    shell(recipe)
     return mzml, truth
 
 
 # ── phase 2: search + score (close simulate -> search -> score) ──────────────
 
 
-@command(
+@_recipe(
     f"mkdir -p {{diann}} && DOTNET_ROOT={DOTNET} PATH={DOTNET}:$PATH {DIANN} "
     "--f {data_raw} --fasta {search_fasta} --out {diann}/report.parquet "
     "--fasta-search --predictor --gen-spec-lib --qvalue {qvalue} --threads {search_threads} "
     "--met-excision --cut 'K*,R*' --missed-cleavages {max_missed_cleavages} "
     "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35 "
-    "--reanalyse --relaxed-prot-inf",
-    threads=16,
-    ram="32Gi",
+    "--reanalyse --relaxed-prot-inf"
 )
+@command(threads=16, ram="32Gi")
 def search(
     data_raw: ThermoRawData,
     search_fasta: str,
@@ -1282,40 +1341,42 @@ def search(
     search_threads: int,
     max_missed_cleavages: int,
     min_length: int,
-    max_length: int,
+    max_length: int, recipe: str = "",
 ):
     """SEARCH: DiaNN library-free over the rendered `.raw` (predict a spectral library from the FASTA,
     then search). Reads `.raw` natively via the .NET 8 runtime. The FASTA is a content-hashed dependency;
     a different render (`.raw` input) or a different DB is a different search."""
-    diann = output(DiannReport)
+    diann = outputs(DiannReport)
+    shell(recipe)
     return diann
 
 
-@command(
+@_recipe(
     "python -m timsim_eval.v2_thermo_eval "
     "--report {diann}/report.parquet --truth {truth} --peptides {peptides} "
     "--fdr {qvalue} --out {metrics}"
 )
-def score(diann: DiannReport, truth: ThermoTruth, peptides: Peptides, qvalue: float):
+@command
+def score(diann: DiannReport, truth: ThermoTruth, peptides: Peptides, qvalue: float, recipe: str = ""):
     """SCORE: the DiaNN report against the render's answer key. Hierarchical recall + FDP + recall-by-
     abundance-decile, content-addressed to the exact `.raw`/truth/DB that produced it — so the number
     can never be attributed to the wrong run."""
-    metrics = output(ScoreMetrics)
+    metrics = outputs(ScoreMetrics)
+    shell(recipe)
     return metrics
 
 
 # ── phase 2 for the lean Bruker `.d` (dia-PASEF; DiaNN reads `.d` NATIVELY — no .NET) ──
 
 
-@command(
+@_recipe(
     f"mkdir -p {{diann}} && {DIANN} "
     "--f {data_d} --fasta {search_fasta} --out {diann}/report.parquet "
     "--fasta-search --predictor --gen-spec-lib --qvalue {qvalue} --threads {search_threads} "
     "--met-excision --cut 'K*,R*' --missed-cleavages {max_missed_cleavages} "
-    "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35",
-    threads=16,
-    ram="32Gi",
+    "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35"
 )
+@command(threads=16, ram="32Gi")
 def search_bruker(
     data_d: BrukerRawDataV2,
     search_fasta: str,
@@ -1323,12 +1384,13 @@ def search_bruker(
     search_threads: int,
     max_missed_cleavages: int,
     min_length: int,
-    max_length: int,
+    max_length: int, recipe: str = "",
 ):
     """SEARCH (Bruker dia-PASEF): DiaNN library-free over the rendered `.d`. Unlike the Thermo `.raw`, a
     Bruker `.d` is DiaNN's NATIVE input on Linux — no .NET runtime. The FASTA is a content-hashed
     dependency; a different render or DB is a different search."""
-    diann = output(DiannReport)
+    diann = outputs(DiannReport)
+    shell(recipe)
     return diann
 
 
@@ -1337,15 +1399,14 @@ def search_bruker(
 # regenerating it. The library is a deterministic function of the FASTA and the digest
 # settings, NOT of the data -- for the 20,535-protein human proteome it costs ~42 min and
 # 2.1 GB, so a 15-arm ramp that rebuilds it per arm burns ~11 h producing identical bytes.
-@command(
+@_recipe(
     f"mkdir -p {{diann}} && {DIANN} "
     "--f {data_d} --fasta {search_fasta} --out {diann}/report.parquet "
     "--lib {speclib} --qvalue {qvalue} --threads {search_threads} "
     "--met-excision --cut 'K*,R*' --missed-cleavages {max_missed_cleavages} "
-    "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35",
-    threads=16,
-    ram="32Gi",
+    "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35"
 )
+@command(threads=16, ram="32Gi")
 def search_bruker_lib(
     data_d: BrukerRawDataV2,
     search_fasta: str,
@@ -1354,62 +1415,66 @@ def search_bruker_lib(
     search_threads: int,
     max_missed_cleavages: int,
     min_length: int,
-    max_length: int,
+    max_length: int, recipe: str = "",
 ):
     """SEARCH (Bruker dia-PASEF): DiaNN library-free over the rendered `.d`. Unlike the Thermo `.raw`, a
     Bruker `.d` is DiaNN's NATIVE input on Linux — no .NET runtime. The FASTA is a content-hashed
     dependency; a different render or DB is a different search."""
-    diann = output(DiannReport)
+    diann = outputs(DiannReport)
+    shell(recipe)
     return diann
 
 
-@command(
+@_recipe(
     "python -m timsim_eval.v2_thermo_eval "
     "--report {diann}/report.parquet --truth {truth} --peptides {peptides} "
     "--fdr {qvalue} --out {metrics}"
 )
-def score_bruker(diann: DiannReport, truth: BrukerTruthV2, peptides: Peptides, qvalue: float):
+@command
+def score_bruker(diann: DiannReport, truth: BrukerTruthV2, peptides: Peptides, qvalue: float, recipe: str = ""):
     """SCORE (Bruker): identical to `score`, but keyed on the Bruker answer key [`BrukerTruthV2`]. The
     `timsim_eval` scorer is instrument-agnostic — the truth schema is the same 8 columns — so the Bruker
     `.d` closes search→score exactly like the Thermo path."""
-    metrics = output(ScoreMetrics)
+    metrics = outputs(ScoreMetrics)
+    shell(recipe)
     return metrics
 
 
-@command(
+@_recipe(
     "python -m timsim_eval.v2_thermo_eval "
     "--report {diann}/report.parquet --truth {truth} --peptides {peptides} "
     "--background-report {background}/report.parquet "
     "--fdr {qvalue} --out {metrics}"
 )
+@command
 def score_bruker_bg(
     diann: DiannReport,
     background: DiannReport,
     truth: BrukerTruthV2,
     peptides: Peptides,
-    qvalue: float,
+    qvalue: float, recipe: str = "",
 ):
     """SCORE (Bruker, A2 real-data noise): like `score_bruker`, but subtracts the noise-only control's IDs
     from FDP. With A2 the reference blank's real peptides get identified by the search — they are NOT false
     positives against the synthetic answer key, so counting them would inflate FDP. `background` is the
     DiaNN report of the `--noise-only` control render (same seed, background alone); the scorer removes its
     IDs (`background − ground_truth`, never a real synthetic hit). See REALISM_PLAN.md."""
-    metrics = output(ScoreMetrics)
+    metrics = outputs(ScoreMetrics)
+    shell(recipe)
     return metrics
 
 
 # ── HYE quant (P0.2): a JOINT DiaNN run over both conditions' `.d`, then per-organism fold-change ──
 
 
-@command(
+@_recipe(
     f"mkdir -p {{diann}} && {DIANN} "
     "--f {data_a} --f {data_b} --fasta {search_fasta} --out {diann}/report.parquet "
     "--fasta-search --predictor --gen-spec-lib --qvalue {qvalue} --threads {search_threads} "
     "--met-excision --cut 'K*,R*' --missed-cleavages {max_missed_cleavages} "
-    "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35",
-    threads=16,
-    ram="32Gi",
+    "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35"
 )
+@command(threads=16, ram="32Gi")
 def search_bruker_joint(
     data_a: BrukerRawDataV2,
     data_b: BrukerRawDataV2,
@@ -1418,22 +1483,24 @@ def search_bruker_joint(
     search_threads: int,
     max_missed_cleavages: int,
     min_length: int,
-    max_length: int,
+    max_length: int, recipe: str = "",
 ):
     """SEARCH (Bruker, JOINT): the two HYE conditions' `.d` in ONE DiaNN run (`--f A --f B`), so DiaNN does
     cross-run normalization + MaxLFQ as a single experiment — the quant benchmark needs joint quant, which
     a merge of two independent searches cannot recover. `data_a` is condition A (reference, Run.Index 0),
     `data_b` is B (Run.Index 1). See HYE_QUANT.md."""
-    diann = output(DiannReport)
+    diann = outputs(DiannReport)
+    shell(recipe)
     return diann
 
 
-@command(
+@_recipe(
     "python -m timsim_eval.v2_quant_eval "
     "--report {diann}/report.parquet --peptides {peptides} --occurrences {occurrences} "
     "--proteome {proteome} --design {design_spec} --run-col Run.Index --run-a 0 --run-b 1 "
-    "--fdr {qvalue} --delta {delta} --out {metrics}",
+    "--fdr {qvalue} --delta {delta} --out {metrics}"
 )
+@command
 def quant(
     diann: DiannReport,
     peptides: Peptides,
@@ -1441,29 +1508,29 @@ def quant(
     proteome: Proteome,
     design_spec: str,
     qvalue: float,
-    delta: float,
+    delta: float, recipe: str = "",
 ):
     """SCORE (HYE quant): per-organism log2 fold-change recovery from the joint report. Organism-unique
     peptide-level `log2(B/A)` vs the design's expected ratios; median residual + MAD + %correct, three
     normalization views, eligibility + detection tables. `design` (design.toml) supplies the expected
     ratios (content-hashed so editing the mixture restages). See HYE_QUANT.md."""
-    metrics = output(ScoreMetrics)
+    metrics = outputs(ScoreMetrics)
+    shell(recipe)
     return metrics
 
 
 # ── phospho site-localization (P1.3): DiaNN with --monitor-mod, then FLR ──
 
 
-@command(
+@_recipe(
     f"mkdir -p {{diann}} && {DIANN} "
     "--f {data_d} --fasta {search_fasta} --out {diann}/report.parquet "
     "--fasta-search --predictor --gen-spec-lib --qvalue {qvalue} --threads {search_threads} "
     "--met-excision --cut 'K*,R*' --missed-cleavages {max_missed_cleavages} "
     "--min-pep-len {min_length} --max-pep-len {max_length} "
-    "--var-mod 'UniMod:21,79.966331,STY' --monitor-mod 'UniMod:21' --var-mods 2",
-    threads=16,
-    ram="32Gi",
+    "--var-mod 'UniMod:21,79.966331,STY' --monitor-mod 'UniMod:21' --var-mods 2"
 )
+@command(threads=16, ram="32Gi")
 def search_bruker_phospho(
     data_d: BrukerRawDataV2,
     search_fasta: str,
@@ -1471,20 +1538,22 @@ def search_bruker_phospho(
     search_threads: int,
     max_missed_cleavages: int,
     min_length: int,
-    max_length: int,
+    max_length: int, recipe: str = "",
 ):
     """SEARCH (Bruker, phospho): DiaNN with variable Phospho on STY and `--monitor-mod` — which enables
     per-site LOCALIZATION (PTM.Site.Confidence + Site.Occupancy.Probabilities in the report). See
     PHOSPHO_FLR.md."""
-    diann = output(DiannReport)
+    diann = outputs(DiannReport)
+    shell(recipe)
     return diann
 
 
-@command(
+@_recipe(
     "python -m timsim_eval.v2_flr_eval "
     "--report {diann}/report.parquet --truth {truth} --precursors {precursors} "
-    "--modforms {modforms} --peptides {peptides} --fdr {qvalue} --target-flr {flr_target} --out {metrics}",
+    "--modforms {modforms} --peptides {peptides} --fdr {qvalue} --target-flr {flr_target} --out {metrics}"
 )
+@command
 def score_flr(
     diann: DiannReport,
     truth: BrukerTruthV2,
@@ -1492,27 +1561,27 @@ def score_flr(
     modforms: Modforms,
     peptides: Peptides,
     qvalue: float,
-    flr_target: float,
+    flr_target: float, recipe: str = "",
 ):
     """SCORE (phospho FLR): empirical false-localization rate vs simulator truth. The true site comes from
     the render's modforms (`precursor→modform→mod_positions`); DiaNN's localized site + `PTM.Site.Confidence`
     give the FLR(τ) / recall(τ) curve over the isolated single-isomer eligible set. See PHOSPHO_FLR.md."""
-    metrics = output(ScoreMetrics)
+    metrics = outputs(ScoreMetrics)
+    shell(recipe)
     return metrics
 
 
 # ── phase 2 for the lean SCIEX mzML (DiaNN reads open mzML NATIVELY — no .NET) ──
 
 
-@command(
+@_recipe(
     f"mkdir -p {{diann}} && {DIANN} "
     "--f {mzml} --fasta {search_fasta} --out {diann}/report.parquet "
     "--fasta-search --predictor --gen-spec-lib --qvalue {qvalue} --threads {search_threads} "
     "--met-excision --cut 'K*,R*' --missed-cleavages {max_missed_cleavages} "
-    "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35",
-    threads=16,
-    ram="32Gi",
+    "--min-pep-len {min_length} --max-pep-len {max_length} --var-mods 1 --unimod35"
 )
+@command(threads=16, ram="32Gi")
 def search_sciex(
     mzml: SciexMzmlData,
     search_fasta: str,
@@ -1520,51 +1589,56 @@ def search_sciex(
     search_threads: int,
     max_missed_cleavages: int,
     min_length: int,
-    max_length: int,
+    max_length: int, recipe: str = "",
 ):
     """SEARCH (SCIEX SWATH): DiaNN library-free over the rendered open **mzML** — DiaNN's native open
     input, no .NET, no vendor SDK. The FASTA is a content-hashed dependency."""
-    diann = output(DiannReport)
+    diann = outputs(DiannReport)
+    shell(recipe)
     return diann
 
 
-@command(
+@_recipe(
     "python -m timsim_eval.v2_thermo_eval "
     "--report {diann}/report.parquet --truth {truth} --peptides {peptides} "
     "--fdr {qvalue} --out {metrics}"
 )
-def score_sciex(diann: DiannReport, truth: SciexTruthV2, peptides: Peptides, qvalue: float):
+@command
+def score_sciex(diann: DiannReport, truth: SciexTruthV2, peptides: Peptides, qvalue: float, recipe: str = ""):
     """SCORE (SCIEX): the same instrument-agnostic `timsim_eval` scorer, keyed on the SWATH answer key
     [`SciexTruthV2`] — the SCIEX mzML closes search→score exactly like Thermo/Bruker."""
-    metrics = output(ScoreMetrics)
+    metrics = outputs(ScoreMetrics)
+    shell(recipe)
     return metrics
 
 
 # ── phase 2 for Bruker DDA-PASEF (Sage database search of the `.d`; NOT DiaNN, which is DIA-only) ──
 
 
-@command(
-    f"mkdir -p {{sage}} && {SAGE} -f {{search_fasta}} -o {{sage}} {SAGE_CONFIG} {{data_d}}",
-    threads=16,
-    ram="32Gi",
+@_recipe(
+    f"mkdir -p {{sage}} && {SAGE} -f {{search_fasta}} -o {{sage}} {SAGE_CONFIG} {{data_d}}"
 )
-def search_dda(data_d: BrukerDdaData, search_fasta: str):
+@command(threads=16, ram="32Gi")
+def search_dda(data_d: BrukerDdaData, search_fasta: str, recipe: str = ""):
     """SEARCH (Bruker DDA): Sage database search over the rendered `.d` (native `.d` reader). The Sage
     config (enzyme/mods/tolerances) is `TIMSIM_SAGE_CONFIG`; the FASTA is overridden per run with `-f`, so
     the same content-hashed dependency logic applies (a different render or DB is a different search)."""
-    sage = output(SageReport)
+    sage = outputs(SageReport)
+    shell(recipe)
     return sage
 
 
-@command(
+@_recipe(
     "python -m timsim_eval.v2_dda_eval "
     "--sage {sage}/results.sage.tsv --truth {truth} --peptides {peptides} --fdr {qvalue} --out {metrics}"
 )
-def score_dda(sage: SageReport, truth: DdaTruth, peptides: Peptides, qvalue: float):
+@command
+def score_dda(sage: SageReport, truth: DdaTruth, peptides: Peptides, qvalue: float, recipe: str = ""):
     """SCORE (Bruker DDA): map Sage's PSMs (`scannr` → `tdf_precursor_id`) onto the selection-event answer
     key. DDA recall is CONDITIONAL — over the precursors DDA actually fragmented (top-N), not all
     precursors — because DDA only selects a subset per cycle."""
-    metrics = output(ScoreMetrics)
+    metrics = outputs(ScoreMetrics)
+    shell(recipe)
     return metrics
 
 

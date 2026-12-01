@@ -378,7 +378,7 @@ def test_editing_the_charge_table_invalidates_the_empirical_node(tmp_path):
     P = Pipeline(dag)
     tf.job(P, base(charge_model="empirical", charge_table=str(table)))
     node = P.precursors
-    token = lambda: node.node_type.invalidator(node)  # noqa: E731
+    token = node.invalidation_token
     before = token()
     table.write_text(TABLE_ROWS + "3\t1\t20\t0\t0.3\t0.4\t0.3\n")
     assert token() != before, "an in-place table edit must change the empirical node's token"
