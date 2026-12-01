@@ -123,6 +123,84 @@ real run IS the noise).
 
 ---
 
+## C. Claim-dependent validity: what each property needs, and for which claim
+
+A and B add realism. This section says **how much realism a given result needs**. It is adapted from a
+claim-dependent validity matrix written during the TimSim revision, inspired by the 2026 ELIXIR evaluation
+framework for synthetic biological data.
+
+**Key idea.** TimSim does not need one global realism score. The unit of judgement is *simulated property ×
+downstream claim*. For each property, ask three questions:
+
+- What does the processing software implicitly assume about it?
+- Which claims depend on it?
+- What happens to those claims if TimSim gets it wrong?
+
+**Operational "close enough":** for a given claim, the downstream conclusion stays stable across the
+empirically plausible range of mismatch between simulated and real data.
+
+### C.1 Property matrix, mapped onto v2's knobs
+
+"Knobs" are the `timsim_flow.py` flags (or render flags) that control the property today. Those knobs are
+what a perturbation sweep (C.2 B) varies. "—" means v2 has no knob yet, so that property cannot be swept.
+
+| Simulated property | Real data / what software expects | What TimSim does | v2 knobs | Claims that depend on it | If TimSim is wrong | Best next validation |
+|---|---|---|---|---|---|---|
+| Abundance / ionisation | Large dynamic range; signal tracks abundance imperfectly | Explicit abundance model plus peptide-specific response | `--flyability{,-median,-sigma}`, `--intensity-scale`, `--template-ms1-median`, `--run-intensity-cv`, `--instrument-cv`, `--ion-count-noise` (see REALISM_MODEL.md §4–6) | Quantification; low-abundance IDs | Too simple → sensitivity and quant look optimistic | Compare conditional intensity/abundance distributions; sweep dynamic range and peptide-response variance |
+| RT / peak shape | Structured RT with run-specific error, variable widths and tailing; feature finders expect coherent chromatographic peaks | Predicted RT plus an explicit peak-shape model | `--peak-shape`, `--legacy-rt-*`, `--run-rt-sd`, `--target-p`, `--gradient-s` (REALISM_MODEL.md §7) | Feature finding; MBR; quantification | Over-regular peaks make matching and integration too easy | Match RT residuals and width/tailing distributions; perturb across measured ranges |
+| Ion mobility / CCS | Sequence- and charge-dependent CCS with experimental spread; coherent IM features | Predicted CCS distributions transformed to mobility | `--run-im-sd` (CCS predictor via timsim-predict) | Feature detection; matching; co-isolation | Too narrow or too accurate → separation too easy | Compare conditional CCS residuals and IM widths, real vs sim |
+| Charge state | Depends on sequence and chemistry; search spaces favour common charges | Mechanistic or learned charge-state model | `--charge-model`, `--charge-table`, `--min-charge-contrib` | Identification; acquisition scheduling | Wrong charge mix changes search space and acquisition difficulty | Compare charge distributions conditional on m/z, length, sequence and abundance |
+| Isotope envelope | Chemistry-driven envelope plus missing or noisy peaks and detector effects | Composition-derived isotope pattern | — (only `--ion-count-noise` roughens near the floor) | Precursor detection; deisotoping | Too perfect → precursor inference too easy | Add and fit observation noise and missing-peak processes around the physical envelope |
+| Isolation / co-fragmentation | Smooth quadrupole transmission; neighbouring precursors interfere | Explicit smooth isolation-window transmission | — (follows the acquisition scheme) | DIA interference; chimericity; deconvolution | Too little interference makes DIA easier; wrong edges bias co-isolation | Compare local co-isolation/interference distributions and edge behaviour |
+| Fragmentation | Backbone ions plus missing ions, neutral losses, residual precursor, interference, stochasticity | Predicted backbone intensities with explicit omissions | `--frag-model`, `--collision-energy`, `--ms2-gain` | Identification; FDR; localisation | **High risk of optimistic bias:** spectra sit closer to what algorithms expect than real spectra do | Measure real-vs-sim prediction residuals; sweep missingness, extra ions, interference, intensity noise |
+| Mass accuracy / calibration | Narrow but non-ideal error distribution, with drift and outliers | Explicit mass-error model | `--noise-mz-ppm`, `--noise-frag-ppm`, `--noise-mz-uniform`, `--noise-mz-draw`, `--noise-seed` (A1) | Identification; FDR | Too accurate makes matching easier and leaves fewer accidental candidates | Fit conditional error/drift distributions; run calibration-robustness sweeps |
+| Background / contaminants | Complex chemical/electronic background plus unrelated peptide-like signal | Recorded blank background; contaminants handled in truth accounting | `--noise-real-data` + `--noise-*` (A2), `--spike-into` (B), `--min-peak-intensity{,-ms2}` | ID/FDR; quantification | Too little or mismatched interference makes false discovery too easy | Compare local background density and interference around target features |
+| Acquisition logic | Scheduling depends on imperfect online signals and instrument constraints | Explicit PASEF acquisition; DDA uses perfectly known precursor features | `--bruker-dda`, `--dda-precursors-every`, `--dda-max-precursors`, `--dda-exclusion-width`; `--sciex-*` | DDA vs DIA method comparison | Perfect precursor knowledge favours recovery and hides acquisition failure modes | Inject feature-detection uncertainty and acquisition errors; compare selected-precursor statistics |
+| Overall raw-data structure | Coupled RT–m/z–IM structure that every tool depends on | Native vendor-compatible output with full experiment geometry | (writers: Bruker `.d`, Thermo `.raw`, SCIEX mzML) | Global usability; interoperability | A gross mismatch invalidates every downstream conclusion | Quantitative multivariate real-vs-sim comparisons, not only bird's-eye plots |
+
+**Gaps this exposes for the v2 roadmap.**
+
+- Isotope envelope, isolation/co-fragmentation and fragmentation missingness have no perturbation knob yet,
+  so no claim that depends on them can be stress-tested. Fragmentation is the highest-risk row.
+- DDA precursor selection is idealised: no feature-detection uncertainty is modelled.
+
+### C.2 Four layers of validity
+
+| Layer | Question | What TimSim already provides | What still needs strengthening |
+|---|---|---|---|
+| Structural fidelity | Does the generated experiment have the structure of real LC-IMS-MS data? | Native vendor formats, LC-IMS-MS geometry, acquisition-aware simulation, qualitative raw-space agreement | Quantitative, conditional real-vs-sim comparisons |
+| Algorithm-facing fidelity | Does it reproduce the properties downstream software actually relies on? | Largely implicit: the simulator is built around the features processing algorithms use | Make software assumptions explicit; compare how strongly real and simulated data satisfy them |
+| Behavioural utility | Do independent real tools behave meaningfully on the simulated data? | Multiple search tools process the data and show recognisable performance and failure patterns | Compare those behaviours directly with matched real-data benchmarks |
+| Claim validity | Is the simulation adequate for *this* scientific conclusion? | Known ground truth allows exact evaluation inside the generative model | Test whether the conclusion survives plausible departures from the simulator's assumptions |
+
+### C.3 Mapping the validity envelope (the protocol)
+
+- **A. Measure the discrepancy.** For each important property X, compare the conditional distributions
+  P_real(X | Z) and P_sim(X | Z). Focus on algorithm-relevant residuals, not only global similarity. The
+  yardstick is the spread between real replicates.
+- **B. Perturb plausible mismatches.** Expose missingness, interference, RT noise, IM width, mass error,
+  fragmentation error and so on as controllable parameters (the knobs in C.1). Sweep them through
+  empirically plausible ranges.
+- **C. Track claim stability.** Evaluate the metric M(λ) (identification error, FDR, localisation error,
+  quantification error) across the sweep. If the conclusion is stable across the plausible region, that is
+  the operational "close enough".
+
+**Fix acceptance thresholds before opening the data**, as in the golden gate and REALISM_MODEL.md §11. Report
+a stress test as a sensitivity check, not as validation: a small shift in an endpoint that already misses
+its ceiling shows limited local sensitivity, not validity.
+
+### C.4 Complementary evidence
+
+| Evidence source | Strength | Weakness | What it tells us |
+|---|---|---|---|
+| Synthetic ground truth (TimSim) | Truth fully observable and controllable | External validity limited by the generative model | What happens when truth is known exactly; persistent errors form an empirical error floor (a failure even in the favourable case) |
+| Real-data entrapment | Full experimental realism | Truth only partly constructed or observable; sensitivity depends on the entrapment design | Whether comparable calibration failures appear in genuine experimental complexity |
+| Perturbation robustness (C.3) | Directly tests dependence on simulator assumptions | Requires defining empirically plausible perturbation ranges | Whether the claim survives realistic departures between simulation and reality |
+
+Spike-into-real (B) sits between the first two: the background is real and only the spikes are labelled.
+
+---
+
 ## Sequencing + validation
 
 1. **A1 (m/z-ppm) ✅ DONE + v1-matched.** Validated: `--noise-mz-ppm 0` byte-identical to the frozen
