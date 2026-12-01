@@ -89,6 +89,7 @@ def disk_free(path: Path) -> int:
 
 
 LAUNCH_GRACE_S = 30.0
+UNPREPARED_GRACE_S = 30.0
 
 
 class Service:
@@ -347,15 +348,23 @@ class Service:
 
     def reconcile(self) -> None:
         """Startup: re-prepare half-submitted jobs, adopt surviving workers, mark lost ones interrupted."""
-        for job in self.store.list(states=("queued",), limit=10_000):
-            if not job["prepared"]:
-                got = self.store.get_plan(job["plan_token"])
-                if got is None:
-                    self.store.transition(job["id"], ("queued",), "failed", exit_reason="plan missing")
-                else:
-                    self._prepare(job, got[0])
+        self._recover_unprepared(min_age_s=0.0)
         for job in self.store.list(states=("running",), limit=10_000):
             self._check_running(job)
+
+    def _recover_unprepared(self, min_age_s: float) -> None:
+        """Re-prepare queued jobs whose submitter died between the INSERT and writing the job directory.
+        Run at startup and on every tick (a submitter in ANOTHER server process may die while this one
+        supervises). min_age_s leaves a live submitter time to finish; preparing is idempotent anyway."""
+        now = time.time()
+        for job in self.store.list(states=("queued",), limit=10_000):
+            if job["prepared"] or now - job["created"] < min_age_s:
+                continue
+            got = self.store.get_plan(job["plan_token"])
+            if got is None:
+                self.store.transition(job["id"], ("queued",), "failed", exit_reason="plan missing")
+            else:
+                self._prepare(job, got[0])
 
     def tick(self) -> None:
         if not self.supervising:
@@ -368,6 +377,7 @@ class Service:
                     self._children.pop(jid, None)
             for job in self.store.list(states=("running",), limit=100):
                 self._check_running(job)
+            self._recover_unprepared(min_age_s=UNPREPARED_GRACE_S)
             if not self.store.list(states=("running",), limit=1):
                 self._dispatch_next()
 

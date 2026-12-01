@@ -333,3 +333,37 @@ def test_execution_config_is_bound_into_the_token(make_service, tmp_path):
     b = make_service(env={"TIMSIM_BIN": str(tmp_path / "other-binaries")})
     with pytest.raises(ServiceError, match="execution"):
         b.submit(tok, "k")
+
+
+# -- Codex review round 4 ------------------------------------------------------------------------------------
+
+def test_supervisor_recovers_unprepared_jobs_without_restarting(make_service, monkeypatch):
+    sup = make_service(start=True)                 # alive the whole time
+    other = make_service()                         # a second server process that submits, then dies
+    tok = other.plan(PRESET, 1)["plan_token"]
+    jid = other.submit(tok, "k")["job_id"]
+    shutil.rmtree(Path(other.store.get(jid)["job_dir"]))
+    other.store.update(jid, prepared=0, created=time.time() - 3600)
+    wait_for(lambda: state(sup, jid) == "succeeded")
+
+
+def test_rebuilt_simulator_binary_invalidates_the_plan(make_service, tmp_path):
+    bin_dir = tmp_path / "bin-timsim"
+    bin_dir.mkdir()
+    exe = bin_dir / "timsim-render"
+    exe.write_text("#!/bin/sh\\necho v1\\n")
+    exe.chmod(0o755)
+    svc = make_service(env={"TIMSIM_BIN": str(bin_dir)})
+    tok = svc.plan(PRESET, 1)["plan_token"]
+    exe.write_text("#!/bin/sh\\necho v2\\n")       # same path, different program
+    with pytest.raises(ServiceError, match="execution"):
+        svc.submit(tok, "k")
+
+
+def test_inherited_timsim_bin_is_part_of_the_identity(make_service, tmp_path, monkeypatch):
+    from timsim_mcp.planning import execution_identity
+    svc = make_service()
+    monkeypatch.setenv("TIMSIM_BIN", str(tmp_path / "a"))
+    a = execution_identity(svc.cfg)
+    monkeypatch.setenv("TIMSIM_BIN", str(tmp_path / "b"))
+    assert execution_identity(svc.cfg) != a

@@ -239,6 +239,7 @@ def main(argv=None) -> int:
     except (FetchError, OSError, zipfile.BadZipFile, KeyError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    dest.mkdir(parents=True, exist_ok=True)   # vendored-only requests never create it otherwise
     (dest / "assets.toml").write_text(assets_toml(m, ids, dest))
     print(f"wrote {dest / 'assets.toml'}")
     return 0

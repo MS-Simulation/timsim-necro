@@ -134,3 +134,9 @@ def test_templates_dir_registers_every_preset_asset(tmp_path):
         assert set(p.assets.values()) <= set(cfg.assets), p.id
     assert cfg.assets["blank-diapasef-g241217"].path == (tmp_path / "tpl/zenodo-15740932/"
                                                          "G241217_011_Slot2-2_1_16312.d").resolve()
+
+
+def test_vendored_only_fetch_into_a_new_destination(tmp_path):
+    dest = tmp_path / "fresh" / "templates"
+    assert fetch.main(["--dest", str(dest), "design-dia-h01"]) == 0
+    assert "design-dia-h01" in (dest / "assets.toml").read_text()

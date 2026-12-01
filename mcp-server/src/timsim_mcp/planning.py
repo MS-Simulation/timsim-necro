@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -112,16 +113,47 @@ def compose(cfg: ServerConfig, registry: AssetRegistry, preset: Preset, replicat
     return plan
 
 
+# The programs the flow runs by name: the Rust binaries under $TIMSIM_BIN (timsim-*) and the Python
+# prediction/evaluation tools it finds on PATH.
+PATH_TOOLS = ("timsim-ccs", "timsim-rt", "timsim-fragments", "timsim-eval")
+_exe_cache: dict[tuple, str] = {}
+
+
+def _exe_sha256(p: Path) -> str:
+    """Content hash of an executable, cached by (device, inode, size, mtime, ctime): replacing or
+    rebuilding a binary changes the key, so a stale hash is never reused."""
+    st = p.stat()
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if key not in _exe_cache:
+        _exe_cache[key] = sha256_file(p)
+    return _exe_cache[key]
+
+
 def execution_identity(cfg: ServerConfig) -> dict:
-    """What decides which programs run the plan: the necroflow executable, the node store, and the
-    operator's environment overrides (TIMSIM_BIN selects the simulator binaries, PATH_PREPEND the
-    prediction tools). Part of the token, so a server restarted with other binaries refuses old plans."""
+    """What decides which programs run the plan, by CONTENT: the necroflow executable, every simulator
+    binary in the effective $TIMSIM_BIN (the operator's [env] override, else the inherited value), and the
+    prediction tools the effective PATH resolves. Part of the token, so a plan made before a binary was
+    rebuilt or swapped is refused at submit and at dispatch."""
     import shutil as _sh
-    nf = Path(_sh.which(cfg.necroflow) or cfg.necroflow)
+    env = cfg.child_env()                              # exactly what necroflow and the flow will see
+    nf = Path(_sh.which(cfg.necroflow, path=env.get("PATH")) or cfg.necroflow)
+    tb = env.get("TIMSIM_BIN")
+    bins = {}
+    if tb and Path(tb).is_dir():
+        for b in sorted(Path(tb).glob("timsim-*")):
+            if b.is_file() and os.access(b, os.X_OK):
+                bins[b.name] = _exe_sha256(b)
+    tools = {}
+    for t in PATH_TOOLS:
+        w = _sh.which(t, path=env.get("PATH"))
+        tools[t] = _exe_sha256(Path(w)) if w else None
     return {
         "necroflow": str(nf.resolve()) if nf.exists() else str(nf),
-        "necroflow_sha256": sha256_file(nf) if nf.is_file() else None,
+        "necroflow_sha256": _exe_sha256(nf) if nf.is_file() else None,
         "nodes_dir": str(cfg.nodes_dir),
+        "timsim_bin": tb,
+        "timsim_binaries": bins,
+        "path_tools": tools,
         "env": dict(sorted(cfg.env.items())),
         "path_prepend": list(cfg.path_prepend),
     }
