@@ -41,7 +41,7 @@ intensity model).
 
 ```bash
 make predict-deps         # necroflow + timsim-predict → pepdl → mscorepy   (the lean prediction stack)
-make rust-bins            # cargo install timsim-cli from git (crates.io deps only, no rustims)
+make rust-bins            # cargo install timsim-cli from git (crates.io deps + the MS-Simulation mzdata fork; no rustims)
 ```
 
 **Two things the flow needs from you, and both are easy to miss.**
