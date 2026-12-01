@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools >= 64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "timsim-mcp"
+version = "0.1.0.dev0"
+description = "MCP server that hands out validated timsim v2 presets and runs them through the necroflow flow."
+license = { text = "MIT" }
+requires-python = ">=3.11"
+# The server only talks to necroflow through its CLI (`necroflow outputs --json`, `necroflow run`), so the
+# flow's own environment (necroflow, timsim-predict, timsim-eval, ...) stays separate from this one.
+# The MCP SDK is pinned to the 2.x line; necroflow's own `[mcp]` extra uses the same `mcp.server.mcpserver` API.
+dependencies = [
+    "mcp >= 2.3, < 3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+timsim-mcp = "timsim_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+timsim_mcp = ["presets/*.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

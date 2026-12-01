@@ -1,0 +1,21 @@
+# Example timsim-mcp server config.
+#
+# Every input the presets need is public (see ../../DATASETS.md). Fetch them once:
+#     python3 templates/fetch.py --dest /data/timsim-templates
+# and point templates_dir at that directory: each asset in templates/manifest.toml is then registered
+# under its manifest ID, at the path fetch.py put it. No per-machine asset table is needed.
+
+templates_dir = "/data/timsim-templates"
+state_dir = "/data/timsim-mcp"
+necroflow = "/path/to/flow-venv/bin/necroflow"   # the flow environment (timsim-predict, timsim-eval)
+disk_reserve_gb = 20
+max_queued = 4
+
+[env]
+TIMSIM_BIN = "/path/to/timsim-cli/target/release"
+
+# Optional: override or add assets by ID (each path must lie inside asset_roots or the templates).
+# asset_roots = ["/data/own-blanks"]
+# [assets.blank-diapasef-g241217]
+# kind = "bruker_d"
+# path = "/data/own-blanks/G241217_011_Slot2-2_1_16312.d"

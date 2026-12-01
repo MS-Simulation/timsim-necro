@@ -1,0 +1,92 @@
+# HeLa, dia-PASEF, 10,000 peptides, 60-min gradient: the DIA-H01 pilot's final recipe.
+#
+# This preset re-creates the TimSim paper's deposited HeLa 10K run in v2's "v1 mode" (empirical v1
+# charge table, MS2 gain 1.6, flyability sigma 1.36, intensity scale 530,000; per-observation A1 m/z
+# noise and A2 real-blank background; reporting floor 1). The DIA-H01 records in the pubdata-v2 notes
+# (TARGETS.md, 2026-10-10 .. 2026-10-13) hold every value and why it was chosen.
+
+id = "hela-diapasef-10k-60min"
+title = "HeLa, dia-PASEF, 10k peptides, 60 min (timsTOF Pro 2 blank)"
+platform = "bruker-timstof"
+acquisition = "dia-PASEF"
+sample = "HeLa (single proteome)"
+peptides = 10000
+gradient_min = 60.0
+summary = """Single-proteome HeLa digest (paper FASTA), 10,000 sampled peptides, rendered onto a real \
+timsTOF Pro 2 dia-PASEF blank (36 windows) with real-blank background and v1-matched m/z noise. \
+Replicates share the same peptides and abundances; each draws its own noise (v1's replicate semantics)."""
+
+# Asset slots: job key -> the asset ID the operator must register (assets.toml).
+[assets]
+bruker_reference = "blank-diapasef-g241217"
+proteome_spec = "hela-paper-proteome"
+design_spec = "design-dia-h01"
+mods = "mods-basic"
+charge_table = "v1-charge-table"
+
+# Replicate r (1-based) sets `noise_seed = r - 1`: same peptides, abundances and RT/IM, redrawn noise.
+[replicates]
+key = "noise_seed"
+offset = -1
+min = 1
+max = 2            # only 1 and 2 were run
+
+# Frozen job values (timsim_flow.py:job keys). `sign` is forced off by the server for every job.
+[job]
+samples = ["A_R1"]
+sample = "A_R1"
+max_peptides = 10000
+seed = 41
+gradient_s = 3601.5
+peak_shape = "per-peptide-legacy"
+legacy_rt_sigma_mean = 0.9
+legacy_rt_sigma_var = 0.2
+legacy_rt_lambda_mean = 1.5
+legacy_rt_lambda_var = 0.01
+charge_model = "empirical"
+ms2_gain = 1.6
+flyability_sigma = 1.36
+intensity_scale = 530000.0
+min_peak_intensity = 1.0
+noise_mz_ppm = 6.5
+noise_frag_ppm = 6.5
+noise_mz_draw = "per-observation"
+noise_real_data = true
+noise_intensity_max = 150000.0
+noise_precursor_fraction = 0.2
+noise_fragment_fraction = 0.2
+noise_precursor_frames = 5
+noise_fragment_frames = 5
+
+[requests]
+generate = ["raw", "truth"]       # the rendered .d and its answer key
+
+# Admission-control budget. Conservative bounds, not measurements, except where noted.
+[footprint]
+disk_gb_per_replicate = 1.0       # measured: rendered .d + truth 466-543 MB across 29 pilot renders
+disk_gb_shared = 2.0              # bound: digest/precursors/predictions measured < 0.5 GB in the pilot cache
+ram_gb = 8.0                      # bound: pilot budget estimated ~5 GB peak render RAM; NOT measured
+max_replicates_measured = 2
+
+[evidence.executable]
+status = true
+record = "DIA-H01 pilot: this recipe rendered every arm end to end (2026-10-11..13), e.g. render_a2/8974d702..."
+
+[evidence.resource_tested]
+status = false
+record = "Disk measured per render (466-543 MB). Peak RAM and wall time were not recorded at this size, so the preset is not resource-tested; the RAM budget is a conservative bound."
+
+[evidence.validated]
+status = false
+record = """DIA-H01 closing summary (2026-10-13), frozen DIA-NN 2.5 pipeline vs the deposited v1 run: \
+H1 FDR control PASS (1.31% / 2.26%), H2 sensitivity FAIL on replicate 1 (+10.6% TP vs v1; band +-10%) and \
+PASS on replicate 2 (+7.4%), H4 replicate concordance PASS, H5 answer key PASS. The pilot is closed with \
+H2 replicate 1 a recorded FAIL, so this preset is not scientifically validated."""
+scope = "Validation, where it exists, covers exactly this FASTA, peptide count, gradient, blank and noise settings."
+
+[evidence.limits]
+notes = [
+  "Simulated runs are sparser than and distinguishable from real runs; a format-valid .d is not platform realism.",
+  "The reference-.d fingerprint hashes analysis.tdf only (MCP_PLAN.md principle 7).",
+  "Signing is off; sign finished artifacts separately with mzprov.",
+]
