@@ -120,6 +120,8 @@ class Service:
     def _acquire_supervisor(self) -> bool:
         if self._sup_lock is not None:
             return True
+        if not self.cfg.allow_run:
+            return False      # a read-only server never supervises, so it can't hold the lock from one that can
         f = open(self.cfg.state_dir / "supervisor.lock", "a")
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -259,16 +261,7 @@ class Service:
             return self._submitted(prior, replay=True)
         if time.time() > expires:
             raise ServiceError("plan expired; call plan again")
-        # Bind to complete inputs: re-resolve everything and refuse if anything moved.
-        p = self.preset(plan["preset_id"])
-        try:
-            now = compose(self.cfg, self.registry, p, plan["replicates"], plan["include_search"])
-        except PlanError as e:
-            raise ServiceError(f"plan no longer resolves: {e}") from e
-        if token_of(now) != plan_token:
-            changed = [k for k in ("preset_sha256", "assets", "flow_sha256", "jobs", "server_version")
-                       if now[k] != plan[k]]
-            raise ServiceError(f"inputs changed since planning ({', '.join(changed) or 'plan'}); plan again")
+        self.verify_plan(plan, plan_token, when="since planning")
         need = int(plan["reserved_disk"])
         with self.store.tx() as c:
             prior = self.store.by_idempotency_key(c, idempotency_key)   # lost a race with ourselves
@@ -289,6 +282,19 @@ class Service:
                                         jobs_dir=self.cfg.jobs_dir)
         self._prepare(job, plan)
         return self._submitted(self.store.get(job["id"]), replay=False)
+
+    def verify_plan(self, plan: dict, plan_token: str, *, when: str) -> None:
+        """Re-resolve everything the plan was made from and refuse if anything moved (MCP_PLAN.md
+        principle 7). Used at submit and again at dispatch, since a job may wait in the queue."""
+        try:
+            p = self.preset(plan["preset_id"])
+            now = compose(self.cfg, self.registry, p, plan["replicates"], plan["include_search"])
+        except (PlanError, ServiceError) as e:
+            raise ServiceError(f"plan no longer resolves: {e}") from e
+        if token_of(now) != plan_token:
+            changed = [k for k in ("preset_sha256", "assets", "flow_sha256", "jobs", "execution",
+                                   "server_version") if now.get(k) != plan.get(k)]
+            raise ServiceError(f"inputs changed {when} ({', '.join(changed) or 'plan'}); plan again")
 
     def _submitted(self, job: dict, *, replay: bool) -> dict:
         return {"job_id": job["id"], "state": job["state"], "replayed": replay,
@@ -441,7 +447,15 @@ class Service:
             return
         job = queued[0]                     # oldest first
         got = self.store.get_plan(job["plan_token"])
-        if got is not None and got[0].get("include_search") and not self.cfg.allow_search:
+        if got is None:
+            self.store.transition(job["id"], ("queued",), "failed", exit_reason="plan record missing")
+            return
+        try:
+            self.verify_plan(got[0], job["plan_token"], when="while the job was queued")
+        except ServiceError as e:
+            self.store.transition(job["id"], ("queued",), "failed", exit_reason=str(e))
+            return
+        if got[0].get("include_search") and not self.cfg.allow_search:
             self.store.update(job["id"], note="waiting: this job includes search, and the server was started "
                                               "without --allow-search")
             return

@@ -104,6 +104,7 @@ def compose(cfg: ServerConfig, registry: AssetRegistry, preset: Preset, replicat
         "assets": assets,
         "flow": str(cfg.flow),
         "flow_sha256": sha256_file(cfg.flow),
+        "execution": execution_identity(cfg),
         "jobs": jobs,
         "reserved_disk": preset.disk_bytes(replicates),
         "reserved_ram": preset.ram_bytes(),
@@ -111,9 +112,24 @@ def compose(cfg: ServerConfig, registry: AssetRegistry, preset: Preset, replicat
     return plan
 
 
+def execution_identity(cfg: ServerConfig) -> dict:
+    """What decides which programs run the plan: the necroflow executable, the node store, and the
+    operator's environment overrides (TIMSIM_BIN selects the simulator binaries, PATH_PREPEND the
+    prediction tools). Part of the token, so a server restarted with other binaries refuses old plans."""
+    import shutil as _sh
+    nf = Path(_sh.which(cfg.necroflow) or cfg.necroflow)
+    return {
+        "necroflow": str(nf.resolve()) if nf.exists() else str(nf),
+        "necroflow_sha256": sha256_file(nf) if nf.is_file() else None,
+        "nodes_dir": str(cfg.nodes_dir),
+        "env": dict(sorted(cfg.env.items())),
+        "path_prepend": list(cfg.path_prepend),
+    }
+
+
 def token_of(plan: dict) -> str:
     keys = ("server_version", "preset_id", "preset_sha256", "replicates", "include_search", "requests",
-            "assets", "flow", "flow_sha256", "jobs")
+            "assets", "flow", "flow_sha256", "jobs", "execution")
     return "plan-" + hashlib.sha256(json.dumps({k: plan[k] for k in keys}, sort_keys=True).encode()).hexdigest()[:32]
 
 

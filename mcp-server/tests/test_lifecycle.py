@@ -18,6 +18,11 @@ def state(svc, jid):
     return svc.store.get(jid)["state"]
 
 
+def worker_pid(svc, jid):
+    """The worker PID, once recorded (the job is `running` a moment before its PID is)."""
+    return wait_for(lambda: svc.store.get(jid)["worker_pid"])
+
+
 def submit(svc, key="k1", replicates=1):
     tok = svc.plan(PRESET, replicates)["plan_token"]
     return svc.submit(tok, key)["job_id"]
@@ -130,7 +135,7 @@ def test_server_restart_adopts_a_running_worker(make_service, monkeypatch):
     a = make_service(start=True)
     jid = submit(a)
     wait_for(lambda: state(a, jid) == "running")
-    pid = a.store.get(jid)["worker_pid"]
+    pid = worker_pid(a, jid)
     a._stop.set()
     a._thread.join(timeout=5)                 # the "server" is gone; the worker is not
     b = make_service(start=True)              # same state_dir: reconcile at startup
@@ -144,8 +149,7 @@ def test_worker_crash_is_marked_interrupted(make_service, monkeypatch):
     svc = make_service(start=True)
     jid = submit(svc)
     wait_for(lambda: state(svc, jid) == "running")
-    job = svc.store.get(jid)
-    os.killpg(job["worker_pid"], signal.SIGKILL)   # no exit.json can be written
+    os.killpg(worker_pid(svc, jid), signal.SIGKILL)   # no exit.json can be written
     wait_for(lambda: state(svc, jid) == "interrupted")
     assert "without an exit record" in svc.store.get(jid)["exit_reason"]
 
@@ -208,7 +212,7 @@ def test_survivors_of_a_dead_runner_are_killed_before_release(make_service, monk
     job_dir = Path(svc.store.get(jid)["job_dir"])
     gc_pid = int(wait_for(lambda: (job_dir / "grandchild.pid").exists() and
                           (job_dir / "grandchild.pid").read_text()))
-    os.kill(svc.store.get(jid)["worker_pid"], signal.SIGKILL)   # only the runner dies (e.g. OOM kill)
+    os.kill(worker_pid(svc, jid), signal.SIGKILL)   # only the runner dies (e.g. OOM kill)
     wait_for(lambda: state(svc, jid) == "interrupted")
     assert service_mod.group_members(svc.store.get(jid)["worker_pid"]) == []
     assert not Path(f"/proc/{gc_pid}").exists() or \
@@ -302,3 +306,30 @@ def test_max_queued_zero_is_refused(tmp_path, assets_root, fake_nf):
     from conftest import make_cfg
     with pytest.raises(ConfigError, match="max_queued must be >= 1"):
         make_cfg(tmp_path, assets_root, fake_nf, max_queued=0)
+
+
+# -- Codex review round 3 ------------------------------------------------------------------------------------
+
+def test_read_only_server_never_holds_the_supervisor_lock(make_service):
+    ro = make_service(start=True, allow_run=False)
+    rw = make_service(start=True)
+    assert not ro.supervising and rw.supervising
+
+
+def test_inputs_changed_while_queued_fail_at_dispatch(make_service, assets_root):
+    svc = make_service()
+    jid = submit(svc)
+    (assets_root / "hela.fasta").write_text(">changed\nK\n")
+    svc.tick()
+    job = svc.store.get(jid)
+    assert job["state"] == "failed" and "while the job was queued" in job["exit_reason"]
+    assert job["worker_pid"] is None
+
+
+def test_execution_config_is_bound_into_the_token(make_service, tmp_path):
+    a = make_service()
+    tok = a.plan(PRESET, 1)["plan_token"]
+    a._release_supervisor()
+    b = make_service(env={"TIMSIM_BIN": str(tmp_path / "other-binaries")})
+    with pytest.raises(ServiceError, match="execution"):
+        b.submit(tok, "k")
