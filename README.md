@@ -88,10 +88,10 @@ necroflow run job_example.toml --outdir /tmp/necro-job --dry-run
 ### The Python surface
 
 `requirements.txt` is all of it — **three git dependencies** (`necroflow`, `timsim-predict`, `timsim-eval`),
-nothing from imspy. **necroflow must be ≥ 0.0.4** (the flow uses the module-level rule API). A PEP 508
-direct-URL requirement cannot carry a version specifier, so that floor is documented rather than enforced
-by pip; the tracked branch is at or above it, and `pip install 'necroflow>=0.0.4'` from PyPI is the
-enforceable alternative.
+nothing from imspy. **necroflow must be the pinned commit or newer** (main ≥ 13473ed): the flow uses the
+body-declared `@command` API (`outputs(...)` + `shell(...)`), which no PyPI release has yet — PyPI 0.0.8
+is the old template API and will not import the flow, so install from `requirements.txt`, not PyPI. Use
+`pip`, not `uv pip`: uv refuses `pepdl`'s nested git dependency on Chronologer.
 
 ## What's fully lean vs. still coupled
 

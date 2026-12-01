@@ -2,10 +2,13 @@
 #
 # Orchestration framework (the typed DAG).
 # Pinned to a commit: 0.0.7 removed `resolve_command`, so an unpinned install can break the flow import.
-# e1b9356 = 0.0.8 + main (2026-10-06). Moved from 895e3d8 (0.0.7 + main, 2026-09-22) with the flow's tests
-# green and the DIA-H01 pilot DAG resolving to identical node fingerprints and plan (caches stay valid).
-# Needs Python >= 3.11.
-necroflow @ git+https://github.com/MatteoLacki/necroflow@e1b9356cfa0bf6029daedc3876bbb78f621cb789
+# 13473ed = main (2026-12-01), the body-declared `@command` API (outputs(...) + shell(...)); NO PyPI
+# release has it yet (0.0.8 is the old template API and will not import this flow). Moved from e1b9356
+# (0.0.8 + main, 2026-10-06). That API hashes a rule's body, not its shell string, so the stamped
+# template now enters each fingerprint as the `recipe` input (flow `_recipe`); every recipe hash
+# changed in the move, so caches built under e1b9356 are not reused. Outputs verified byte-identical
+# on a SCIEX render. Needs Python >= 3.11.
+necroflow @ git+https://github.com/MatteoLacki/necroflow@13473edc4ef94d0df6bc61bbb6ca6e5740cb71a5
 #
 # Prediction jobs (timsim-ccs / timsim-rt / timsim-fragments) — the pipeline's measurement step.
 # Pulls pepdl -> mscorepy (mscore+ms-chem pyo3 primitives). Fully imspy-free.

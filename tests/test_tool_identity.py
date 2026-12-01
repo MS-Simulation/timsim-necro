@@ -115,8 +115,9 @@ def test_a_fragments_identity_change_reaches_the_fragments_rule(monkeypatch, tmp
     two = _load_flow(monkeypatch, _bin(tmp_path, *ids.values())).fragments
 
     def template(rule):
-        t = vars(rule).get("command") or getattr(rule, "template", None) or repr(vars(rule))
-        return str(t)
+        # necroflow >= 0.0.9 hashes the body, not the shell string; the stamped template reaches the
+        # fingerprint as the rule's `recipe` input, which `_recipe` binds and exposes here.
+        return rule.recipe
 
     assert "timsim-fragments=id-" in template(one)
     assert template(one) != template(two)
