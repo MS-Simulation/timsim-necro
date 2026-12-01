@@ -66,6 +66,7 @@ def main():
         return 0
     if sub == "run":
         print("running", flush=True)
+        Path("necroflow_env.json").write_text(json.dumps({"PYTHONPATH": os.environ.get("PYTHONPATH")}))
         if mode == "fail":
             return 3
         if mode == "sleep":

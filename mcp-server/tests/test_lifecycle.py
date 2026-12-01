@@ -367,3 +367,38 @@ def test_inherited_timsim_bin_is_part_of_the_identity(make_service, tmp_path, mo
     a = execution_identity(svc.cfg)
     monkeypatch.setenv("TIMSIM_BIN", str(tmp_path / "b"))
     assert execution_identity(svc.cfg) != a
+
+
+# -- Codex review round 5 ------------------------------------------------------------------------------------
+
+def test_necroflow_sees_the_inherited_pythonpath(make_service, monkeypatch, tmp_path):
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "flow-src"))
+    svc = make_service(start=True)
+    jid = submit(svc)
+    wait_for(lambda: state(svc, jid) == "succeeded")
+    seen = json.loads((Path(svc.store.get(jid)["job_dir"]) / "necroflow_env.json").read_text())
+    assert seen["PYTHONPATH"] == str(tmp_path / "flow-src")
+
+
+def test_cancel_during_verification_does_not_publish(make_service, monkeypatch):
+    from timsim_mcp import runner
+    svc = make_service()                          # no supervisor: run the worker in-process
+    jid = submit(svc)
+    job_dir = Path(svc.store.get(jid)["job_dir"])
+    real_verify = runner.verify
+
+    def verify_then_cancelled(job, d):
+        out = real_verify(job, d)
+        os.kill(os.getpid(), signal.SIGTERM)      # the cancel lands while outputs are being checked
+        return out
+
+    monkeypatch.setattr(runner, "verify", verify_then_cancelled)
+    old = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    try:
+        assert runner.main([str(job_dir), "tok"]) == 0
+    finally:
+        signal.signal(signal.SIGTERM, old[0])
+        signal.signal(signal.SIGINT, old[1])
+    res = json.loads((job_dir / "exit.json").read_text())
+    assert res["status"] == "cancelled" and "during verification" in res["reason"]
+    assert not (job_dir / "results").exists() and (job_dir / "staging").exists()

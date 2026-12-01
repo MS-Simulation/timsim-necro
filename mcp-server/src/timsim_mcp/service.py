@@ -83,6 +83,19 @@ def mem_available() -> int:
     return 0
 
 
+def _runner_env() -> dict:
+    """The worker needs this package importable, so its source directory is PREPENDED to PYTHONPATH. The
+    original value travels in TIMSIM_MCP_ORIG_PYTHONPATH and the runner restores it for necroflow, so the
+    flow runs with exactly the environment the plan was checked in."""
+    env = dict(os.environ)
+    orig = env.get("PYTHONPATH")
+    mine = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = mine + (os.pathsep + orig if orig else "")
+    env["TIMSIM_MCP_ORIG_PYTHONPATH_SET"] = "1" if orig is not None else "0"
+    env["TIMSIM_MCP_ORIG_PYTHONPATH"] = orig or ""
+    return env
+
+
 def disk_free(path: Path) -> int:
     path.mkdir(parents=True, exist_ok=True)
     return shutil.disk_usage(path).free
@@ -490,8 +503,8 @@ class Service:
         try:
             ch = subprocess.Popen([sys.executable, "-m", "timsim_mcp.runner", str(d), token], cwd=d,
                                   stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                  env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
-        except OSError as e:
+                                  env=_runner_env())
+        except (OSError, ValueError) as e:   # e.g. a missing interpreter, or an invalid environment value
             self.store.transition(job["id"], ("running",), "failed", exit_reason=f"could not start worker: {e}")
             return
         finally:

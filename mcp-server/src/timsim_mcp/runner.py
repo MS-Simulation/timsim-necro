@@ -64,6 +64,13 @@ def manifest_entry(path: Path, rel_to: Path) -> dict:
 
 def child_env(job: dict) -> dict:
     env = dict(os.environ)
+    # Undo the server's PYTHONPATH prepend (see service._runner_env): necroflow gets the original.
+    was_set = env.pop("TIMSIM_MCP_ORIG_PYTHONPATH_SET", None)
+    orig = env.pop("TIMSIM_MCP_ORIG_PYTHONPATH", "")
+    if was_set == "1":
+        env["PYTHONPATH"] = orig
+    elif was_set == "0":
+        env.pop("PYTHONPATH", None)
     env.update(job.get("env_set", {}))
     if job.get("path_prepend"):
         env["PATH"] = os.pathsep.join([*job["path_prepend"], env.get("PATH", "")])
@@ -147,7 +154,11 @@ def main(argv: list[str] | None = None) -> int:
             ok, why, artifacts = verify(job, job_dir)
         except Exception as e:  # verification must never leave the job without an exit record
             ok, why, artifacts = False, f"integrity: verification crashed: {e}", []
-        if ok:
+        if ok and terminated["sig"] is not None:
+            # Cancelled while verifying: keep the outputs as incomplete, never publish them.
+            result.update(status="cancelled", reason=f"terminated by signal {terminated['sig']} during verification",
+                          artifacts=artifacts)
+        elif ok:
             os.replace(job_dir / "staging", job_dir / "results")
             for a in artifacts:
                 a["root"] = "results"
