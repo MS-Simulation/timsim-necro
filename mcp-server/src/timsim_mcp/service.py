@@ -6,6 +6,7 @@ job runs, the supervisor watches free disk and cancels it before the reserve is 
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
@@ -97,12 +98,45 @@ class Service:
         cfg.nodes_dir.mkdir(parents=True, exist_ok=True)
         self.store = Store(cfg.db_path)
         self.registry = AssetRegistry(cfg)
-        self.presets: dict[str, Preset] = load_presets(cfg.presets_dir)
         self._children: dict[str, subprocess.Popen] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._tick_lock = threading.Lock()
-        self.reconcile()
+        self._sup_lock = None
+        if self._acquire_supervisor():
+            self.reconcile()
+
+    @property
+    def presets(self) -> dict[str, Preset]:
+        """Read from disk on every use, so an edited preset file is what plan and submit see (and a plan
+        made from the old file no longer matches its token)."""
+        return load_presets(self.cfg.presets_dir)
+
+    # -- the single supervisor ------------------------------------------------------------------------
+    # Several server processes may share one state directory (e.g. one stdio server per client). Only the
+    # holder of state_dir/supervisor.lock reconciles and dispatches; the others serve tools and enqueue.
+    # If the holder exits, the next tick of another server takes over.
+
+    def _acquire_supervisor(self) -> bool:
+        if self._sup_lock is not None:
+            return True
+        f = open(self.cfg.state_dir / "supervisor.lock", "a")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.close()
+            return False
+        self._sup_lock = f
+        return True
+
+    def _release_supervisor(self) -> None:
+        if self._sup_lock is not None:
+            self._sup_lock.close()
+            self._sup_lock = None
+
+    @property
+    def supervising(self) -> bool:
+        return self._sup_lock is not None
 
     def filesystems(self) -> list[Path]:
         """Every filesystem a job writes to: the job directories and necroflow's node store, which holds
@@ -129,9 +163,10 @@ class Service:
     # -- discovery ----------------------------------------------------------------------------------------
 
     def preset(self, preset_id: str) -> Preset:
-        if preset_id not in self.presets:
-            raise ServiceError(f"unknown preset {preset_id!r}; available: {sorted(self.presets)}")
-        return self.presets[preset_id]
+        presets = self.presets
+        if preset_id not in presets:
+            raise ServiceError(f"unknown preset {preset_id!r}; available: {sorted(presets)}")
+        return presets[preset_id]
 
     def preset_ready(self, p: Preset) -> tuple[bool, list[str]]:
         problems = []
@@ -146,7 +181,8 @@ class Service:
         nf_ok = shutil.which(self.cfg.necroflow) is not None or Path(self.cfg.necroflow).is_file()
         tb = self.cfg.env.get("TIMSIM_BIN")
         presets = []
-        for p in self.presets.values():
+        all_presets = self.presets
+        for p in all_presets.values():
             ready, problems = self.preset_ready(p)
             presets.append({"id": p.id, "platform": p.platform, "acquisition": p.acquisition,
                             "runnable_here": ready, "problems": problems})
@@ -156,7 +192,8 @@ class Service:
             "necroflow": {"path": self.cfg.necroflow, "found": nf_ok},
             "flow": str(self.cfg.flow),
             "timsim_bin": {"path": tb, "found": bool(tb) and Path(tb).is_dir()},
-            "platforms_with_presets": sorted({p.platform for p in self.presets.values()}),
+            "platforms_with_presets": sorted({p.platform for p in all_presets.values()}),
+            "supervising": self.supervising,
             "presets": presets,
             "resources": {
                 "disk_free_gb": {str(fs): round(disk_free(fs) / 1024**3, 1) for fs in self.filesystems()},
@@ -292,12 +329,15 @@ class Service:
         self.store.close()
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                self.tick()
-            except Exception as e:  # the supervisor must survive anything one tick throws
-                print(f"timsim-mcp supervisor: {e!r}", file=sys.stderr)
-            self._stop.wait(self.cfg.tick_s)
+        try:
+            while not self._stop.is_set():
+                try:
+                    self.tick()
+                except Exception as e:  # the supervisor must survive anything one tick throws
+                    print(f"timsim-mcp supervisor: {e!r}", file=sys.stderr)
+                self._stop.wait(self.cfg.tick_s)
+        finally:
+            self._release_supervisor()
 
     def reconcile(self) -> None:
         """Startup: re-prepare half-submitted jobs, adopt surviving workers, mark lost ones interrupted."""
@@ -312,6 +352,10 @@ class Service:
             self._check_running(job)
 
     def tick(self) -> None:
+        if not self.supervising:
+            if not self._acquire_supervisor():
+                return                     # another server process supervises this state directory
+            self.reconcile()
         with self._tick_lock:
             for jid, ch in list(self._children.items()):
                 if ch.poll() is not None:          # reap our children so they don't linger as zombies
@@ -416,9 +460,8 @@ class Service:
         token = uuid.uuid4().hex
         # Durable launch intent first: if we die after Popen, restart finds a running job with this token and
         # adopts the worker through worker.json instead of launching a second one.
-        if not self.store.transition(job["id"], ("queued",), "running", started=time.time(), launch_token=token,
-                                     worker_pid=None, worker_start_ticks=None, kill_sent=None, note=None):
-            return                          # cancelled between our read and now
+        if not self.store.claim(job["id"], started=time.time(), launch_token=token):
+            return                          # cancelled, or another job started, between our read and now
         log = open(d / "runner.log", "ab")
         try:
             ch = subprocess.Popen([sys.executable, "-m", "timsim_mcp.runner", str(d), token], cwd=d,

@@ -172,8 +172,9 @@ def config_from_dict(doc: dict, *, base: Path, allow_run: bool = False, allow_se
         kill_grace_s=float(doc.get("kill_grace_s", 15.0)),
         heartbeat_stale_s=float(doc.get("heartbeat_stale_s", 120.0)),
     )
-    if cfg.max_queued < 0:
-        raise ConfigError("max_queued must be >= 0")
+    if cfg.max_queued < 1:
+        # Every job passes through `queued` on its way to the worker, so 0 would refuse all work.
+        raise ConfigError("max_queued must be >= 1")
     if not cfg.flow.is_file():
         raise ConfigError(f"flow {cfg.flow} is not a file")
     return cfg

@@ -157,6 +157,7 @@ def test_crash_during_submit_is_reprepared(make_service):
     job_dir = Path(a.store.get(jid)["job_dir"])
     shutil.rmtree(job_dir)                         # as if we died after the INSERT, before the files
     a.store.update(jid, prepared=0)
+    a._release_supervisor()                        # ... and the process is gone
     b = make_service(start=True)
     wait_for(lambda: state(b, jid) == "succeeded")
     assert json.loads((job_dir / "job.json").read_text())["plan_token"] == tok
@@ -192,6 +193,7 @@ def test_only_one_job_runs_at_a_time(make_service, monkeypatch):
 def test_restart_without_run_permission_does_not_dispatch(make_service):
     a = make_service()                         # allowed to run, but no supervisor: the job stays queued
     jid = submit(a)
+    a._release_supervisor()
     b = make_service(start=True, allow_run=False)
     time.sleep(1.0)
     assert state(b, jid) == "queued"
@@ -255,3 +257,48 @@ def test_node_store_filesystem_is_checked(make_service, tmp_path, monkeypatch):
     monkeypatch.setattr(service_mod, "disk_free", lambda p: 0 if p == nodes else 10**15)
     with pytest.raises(ServiceError, match=f"not enough disk on {nodes}"):
         submit(svc)
+
+
+def test_only_one_supervisor_per_state_dir(make_service, monkeypatch):
+    monkeypatch.setenv("FAKE_NF_MODE", "sleep")
+    monkeypatch.setenv("FAKE_NF_SLEEP", "1.0")
+    a = make_service(start=True)
+    b = make_service(start=True)                 # a second server process on the same state directory
+    assert a.supervising and not b.supervising
+    j1, j2 = submit(b, "a"), submit(b, "b")      # b enqueues; a runs them, one at a time
+    seen_both = False
+    end = time.time() + 15
+    while time.time() < end and state(a, j2) != "succeeded":
+        seen_both |= len(a.store.list(states=("running",), limit=10)) > 1
+        time.sleep(0.05)
+    assert not seen_both and state(a, j1) == "succeeded" and state(a, j2) == "succeeded"
+    a._stop.set()
+    a._thread.join(timeout=5)                    # a exits; b takes over supervision
+    wait_for(lambda: b.supervising)
+
+
+def test_claim_refuses_while_another_job_runs(make_service):
+    svc = make_service()
+    j1, j2 = submit(svc, "a"), submit(svc, "b")
+    assert svc.store.claim(j1, started=time.time(), launch_token="x")
+    assert not svc.store.claim(j2, started=time.time(), launch_token="y")
+
+
+def test_edited_preset_invalidates_the_plan(make_service, tmp_path):
+    import shutil as sh
+    from timsim_mcp.config import default_presets_dir
+    pdir = tmp_path / "presets"
+    sh.copytree(default_presets_dir(), pdir)
+    svc = make_service(presets_dir=str(pdir))
+    tok = svc.plan(PRESET, 1)["plan_token"]
+    f = pdir / f"{PRESET}.toml"
+    f.write_text(f.read_text().replace("ms2_gain = 1.6", "ms2_gain = 1.7"))
+    with pytest.raises(ServiceError, match="inputs changed since planning"):
+        svc.submit(tok, "k")
+
+
+def test_max_queued_zero_is_refused(tmp_path, assets_root, fake_nf):
+    from timsim_mcp.config import ConfigError
+    from conftest import make_cfg
+    with pytest.raises(ConfigError, match="max_queued must be >= 1"):
+        make_cfg(tmp_path, assets_root, fake_nf, max_queued=0)

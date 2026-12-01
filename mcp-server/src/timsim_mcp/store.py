@@ -151,6 +151,16 @@ class Store:
                             f"({','.join('?' * len(frm))})", args)
             return cur.rowcount == 1
 
+    def claim(self, job_id: str, *, started: float, launch_token: str) -> bool:
+        """queued -> running, only if no job is running: the check and the claim are one statement, so two
+        dispatchers can never both start a job."""
+        with self.tx() as c:
+            cur = c.execute(
+                "UPDATE jobs SET state = 'running', started = ?, launch_token = ?, worker_pid = NULL, "
+                "worker_start_ticks = NULL, kill_sent = NULL, note = NULL WHERE id = ? AND state = 'queued' "
+                "AND NOT EXISTS (SELECT 1 FROM jobs WHERE state = 'running')", (started, launch_token, job_id))
+            return cur.rowcount == 1
+
     def update(self, job_id: str, **fields) -> None:
         if not fields:
             return
