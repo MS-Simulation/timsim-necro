@@ -127,7 +127,8 @@ real run IS the noise).
 
 A and B add realism. This section says **how much realism a given result needs**. It is adapted from a
 claim-dependent validity matrix written during the TimSim revision, inspired by the 2026 ELIXIR evaluation
-framework for synthetic biological data.
+framework for synthetic biological data. The original is
+[`docs/TimSim_validity_matrix.pdf`](docs/TimSim_validity_matrix.pdf); the tables below add the v2 knobs.
 
 **Key idea.** TimSim does not need one global realism score. The unit of judgement is *simulated property ×
 downstream claim*. For each property, ask three questions:
