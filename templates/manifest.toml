@@ -1,0 +1,186 @@
+# Public sources of every template and input the flow's configs and the timsim-mcp presets use.
+# `templates/fetch.py --dest DIR` materialises them; DATASETS.md (repo root) explains each dataset.
+#
+# Asset forms:
+#   archive + members  members of a source archive, fetched by HTTP range request, each sha256-checked
+#   file               one file of a source, sha256-checked
+#   repo               a small file vendored in this repository
+#   generate + sources a proteome spec written by fetch.py, pointing at fetched FASTA assets
+# sha256 values were computed from the lab's copies, which match the sources' published sizes and (for
+# Zenodo archives) md5s. fetch.py refuses any byte that does not match.
+
+# -- sources ------------------------------------------------------------------------------------------------
+
+[source.zenodo-15740932]
+accession = "Zenodo 15740932"
+doi = "10.5281/zenodo.15740932"
+title = "TimSim: real data blanks, FASTA files, metadata (companion deposit of the TimSim paper)"
+licence = "CC-BY-4.0"
+url = "https://zenodo.org/records/15740932/files/{file}?download=1"
+archives = { "blanks.zip" = "md5:7f47cbb02b2ad4883c273116c097570c", "fasta.zip" = "md5:f627271f03c6634b4f855c1b7d727cc0" }
+
+[source.pxd070049]
+accession = "PRIDE PXD070049"
+title = "LFQ Benchmark Dataset - Generation Beta: Assessing Modern Proteomics Instruments and Acquisition Workflows with High-Throughput LC Gradients"
+reference = "doi:10.64898/2026.01.29.702266"
+licence = "CC0-1.0"
+url = "https://ftp.pride.ebi.ac.uk/pride/data/archive/2026/02/PXD070049/{file}"
+
+# -- Bruker -------------------------------------------------------------------------------------------------
+
+[asset.blank-diapasef-g241217]
+kind = "bruker_d"
+description = "timsTOF Pro 2 dia-PASEF blank G241217_011 (36 windows, 300-1165 Th, 1/K0 0.6-1.6); the DIA-H01 reference"
+source = "zenodo-15740932"
+archive = "blanks.zip"
+dest = "zenodo-15740932/G241217_011_Slot2-2_1_16312.d"
+# The flow and the renderer read only the TDF pair; the .d's other 67 members (LC traces, vendor caches) are not fetched.
+members = [
+  { from = "blanks/dia/G241217_011_Slot2-2_1_16312.d/analysis.tdf", to = "analysis.tdf", bytes = 65269760, sha256 = "a38faabd971c820a0565c68776b53a178083116074d9cc3ff0d04441e1651794" },
+  { from = "blanks/dia/G241217_011_Slot2-2_1_16312.d/analysis.tdf_bin", to = "analysis.tdf_bin", bytes = 243990528, sha256 = "758a1441a623bdb028f2caa82a21f63046da2eb5162ab332b38fe815f659b44b" },
+]
+
+# -- FASTA and proteome specs -------------------------------------------------------------------------------
+
+[asset.hela-paper-fasta]
+kind = "fasta"
+description = "HeLa FASTA of the TimSim paper (20,419 proteins); DIA-H01 proteome and search FASTA"
+source = "zenodo-15740932"
+archive = "fasta.zip"
+dest = "zenodo-15740932/fasta/hela"
+members = [{ from = "fasta/hela/hela.fasta", to = "hela.fasta", bytes = 13658400, sha256 = "1188cde3bd54f50a990da58034c566496faddc150003ac80d0d43c8b7df0afc7" }]
+
+[asset.hye-human-fasta]
+kind = "fasta"
+description = "HYE benchmark, human"
+source = "zenodo-15740932"
+archive = "fasta.zip"
+dest = "zenodo-15740932/fasta/hye"
+members = [{ from = "fasta/hye/all/HUMAN.fasta", to = "HUMAN.fasta", bytes = 13660687, sha256 = "22f8a8184dfa959d6c158c9865ee13b9b50058ab63192a3a77cd698645c5cdb7" }]
+
+[asset.hye-yeast-fasta]
+kind = "fasta"
+description = "HYE benchmark, yeast (UniProt UP000002311, reviewed, 2024-05-17)"
+source = "zenodo-15740932"
+archive = "fasta.zip"
+dest = "zenodo-15740932/fasta/hye"
+members = [{ from = "fasta/hye/all/YEAST.fasta", to = "YEAST.fasta", bytes = 3853808, sha256 = "7568c5705775cfa8f65dd3c76fb4a6002e306149bbff335d02fe499777cb8efe" }]
+
+[asset.hye-ecoli-fasta]
+kind = "fasta"
+description = "HYE benchmark, E. coli (UniProt UP000000558, reviewed, 2024-05-17)"
+source = "zenodo-15740932"
+archive = "fasta.zip"
+dest = "zenodo-15740932/fasta/hye"
+members = [{ from = "fasta/hye/all/ECOLI.fasta", to = "ECOLI.fasta", bytes = 1890347, sha256 = "7c645c4ecf69fa2d138543726a9bd574c0017f6237f8022dc2c3ab906447d130" }]
+
+[asset.hela-paper-proteome]
+kind = "proteome_spec"
+description = "Proteome spec over the paper's HeLa FASTA (DIA-H01)"
+generate = "proteome_spec"
+dest = "specs/hela_paper_proteome.toml"
+sources = [{ fasta = "hela-paper-fasta", organism = "HUMAN" }]
+
+[asset.hye-proteome]
+kind = "proteome_spec"
+description = "HYE mixed proteome (human, yeast, E. coli) for the quant fold-change benchmark"
+generate = "proteome_spec"
+dest = "specs/hye_proteome.toml"
+sources = [
+  { fasta = "hye-human-fasta", organism = "HUMAN" },
+  { fasta = "hye-yeast-fasta", organism = "YEAST" },
+  { fasta = "hye-ecoli-fasta", organism = "ECOLI" },
+]
+
+# -- small inputs vendored in this repository ---------------------------------------------------------------
+
+[asset.design-dia-h01]
+kind = "design_spec"
+description = "DIA-H01 design: every protein expressed, protein-level sigma 0.01, no biological variance"
+repo = "templates/vendored/design_dia_h01.toml"
+
+[asset.v1-charge-table]
+kind = "charge_table"
+description = "Empirical v1 charge-state table (from the deposited TimSim DIA-H01 run, Zenodo 15739188)"
+repo = "templates/vendored/v1_charge_table.tsv"
+
+[asset.mods-basic]
+kind = "mods"
+description = "Carbamidomethyl (fixed) + Met oxidation"
+repo = "flow/configs/mods_basic.toml"
+
+# -- Thermo / SCIEX acquisition templates (PRIDE PXD070049, CC0) --------------------------------------------
+# No timsim-mcp preset uses these yet; they are the templates the Thermo and SCIEX renders are built and
+# tested against. Sizes match PRIDE's file listing; PRIDE publishes no checksums for them.
+
+[asset.astral-dia-15min]
+kind = "thermo_raw"
+description = "Orbitrap Astral DIA, 15 min, 50 ng HYE, Condition A REP1"
+source = "pxd070049"
+file = "LFQ_Astral_DIA_15min_50ng_Condition_A_REP1.raw"
+dest = "pxd070049/LFQ_Astral_DIA_15min_50ng_Condition_A_REP1.raw"
+bytes = 3727583179
+sha256 = "86e949688b7607cf27c15026c485d2b277c6e7af224227a67f5dbc39ac799b41"
+
+[asset.zenotof7600-60vw-5min-wiff]
+kind = "sciex_wiff"
+description = "ZenoTOF 7600 Zeno SWATH, 60 variable windows, 5 min, Condition A REP1 (.wiff method + calibration)"
+source = "pxd070049"
+file = "LFQ_ZenoTOF7600_ZenoSWATH_60VW_5min_50ng_Condition_A_REP1.wiff"
+dest = "pxd070049/LFQ_ZenoTOF7600_ZenoSWATH_60VW_5min_50ng_Condition_A_REP1.wiff"
+bytes = 7124992
+sha256 = "daf701fb97fb85e1a6d8911e629ee35f10858051519fac44b2253c409682434e"
+
+[asset.zenotof7600-60vw-5min-scan]
+kind = "sciex_wiff_scan"
+description = "Spectra (.wiff.scan) of the 60VW 5 min Condition A REP1 run"
+source = "pxd070049"
+file = "LFQ_ZenoTOF7600_ZenoSWATH_60VW_5min_50ng_Condition_A_REP1.wiff.scan"
+dest = "pxd070049/LFQ_ZenoTOF7600_ZenoSWATH_60VW_5min_50ng_Condition_A_REP1.wiff.scan"
+bytes = 231799292
+sha256 = "877f940b0d36fb69b1bb38431fe0ef2508adfaab5faf465b8705a55c8ac21c72"
+
+[asset.zenotof7600-60vw-5min-rep6-scan]
+kind = "sciex_wiff_scan"
+description = "Spectra (.wiff.scan) of the 60VW 5 min Condition A REP6 run"
+source = "pxd070049"
+file = "LFQ_ZenoTOF7600_ZenoSWATH_60VW_5min_50ng_Condition_A_REP6.wiff.scan"
+dest = "pxd070049/LFQ_ZenoTOF7600_ZenoSWATH_60VW_5min_50ng_Condition_A_REP6.wiff.scan"
+bytes = 233074572
+sha256 = "fef6a1f72285f302c2f25ce08868413c94230bdcc4ae4634aeafa87c6cd9e005"
+
+[asset.zenotof7600-65vw-15min-wiff]
+kind = "sciex_wiff"
+description = "ZenoTOF 7600 Zeno SWATH, 65 variable windows, 15 min, Condition C REP1"
+source = "pxd070049"
+file = "LFQ_ZenoTOF7600_ZenoSWATH_65VW_15min_50ng_Condition_C_REP1.wiff"
+dest = "pxd070049/LFQ_ZenoTOF7600_ZenoSWATH_65VW_15min_50ng_Condition_C_REP1.wiff"
+bytes = 9050624
+sha256 = "5ec61cdde82b7331d7340b2e5d624a8ac9758b2b841e536b3ef16458b206d6a7"
+
+[asset.zenotof7600-65vw-15min-scan]
+kind = "sciex_wiff_scan"
+description = "Spectra (.wiff.scan) of the 65VW 15 min Condition C REP1 run"
+source = "pxd070049"
+file = "LFQ_ZenoTOF7600_ZenoSWATH_65VW_15min_50ng_Condition_C_REP1.wiff.scan"
+dest = "pxd070049/LFQ_ZenoTOF7600_ZenoSWATH_65VW_15min_50ng_Condition_C_REP1.wiff.scan"
+bytes = 245004988
+sha256 = "f48a1e05799e02555902978b0204d35e4ffa28a027752e0b3c7d6d97b99bec61"
+
+[asset.zenotof8600-85vw-30min-wiff]
+kind = "sciex_wiff"
+description = "ZenoTOF 8600 Zeno SWATH, 85 variable windows, 30 min nano, Condition B REP2"
+source = "pxd070049"
+file = "LFQ_ZenoTOF8600_ZenoSWATH_85VW_30min_Nano_50ng_Condition_B_REP2.wiff"
+dest = "pxd070049/LFQ_ZenoTOF8600_ZenoSWATH_85VW_30min_Nano_50ng_Condition_B_REP2.wiff"
+bytes = 18664960
+sha256 = "e33e4715c448efef37166bd73ba3afa3958328911f149d13b81d73949fd8a88a"
+
+[asset.zenotof8600-85vw-30min-scan]
+kind = "sciex_wiff_scan"
+description = "Spectra (.wiff.scan) of the 8600 85VW 30 min Condition B REP2 run"
+source = "pxd070049"
+file = "LFQ_ZenoTOF8600_ZenoSWATH_85VW_30min_Nano_50ng_Condition_B_REP2.wiff.scan"
+dest = "pxd070049/LFQ_ZenoTOF8600_ZenoSWATH_85VW_30min_Nano_50ng_Condition_B_REP2.wiff.scan"
+bytes = 3506610051
+sha256 = "5dc8837c17c70947bf8bd326df845d0fd73f94e45a8fa9868b81e0f5c0becdab"

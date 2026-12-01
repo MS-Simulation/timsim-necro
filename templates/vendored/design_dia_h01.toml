@@ -1,0 +1,19 @@
+# DIA-H01 (TimSim paper) design for the v2 re-creation. Every protein of the paper's hela.fasta is
+# expressed (no n_proteins) — the deposited v1 run sampled its 10,000 peptides from the whole digest and
+# gave every one of them signal. v1 drew each peptide's amount independently of its protein, so the
+# protein-level spread is near zero here and the per-peptide spread is carried by flyability
+# (--flyability-sigma, log10), calibrated against v1's own simulated signal (TARGETS.md, 2026-10-10).
+[design]
+reference = "A"
+load_ng   = 200
+seed      = 42
+[abundance]
+HUMAN = { source = "lognormal", sigma = 0.01 }
+[[condition]]
+name = "A"
+mix  = { HUMAN = 1.0 }
+replicates = 1
+technical_replicates = 1
+[variance]
+biological = 0.0
+biological_heterogeneity = 0.0

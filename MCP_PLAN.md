@@ -1,6 +1,7 @@
 # PLAN — a timsim MCP server
 
-Status: DRAFT (plan written 2026-10-09; added to this repo 2026-12-01). Design only; no server code yet.
+Status: v0.1 in development in [`mcp-server/`](mcp-server/) (plan written 2026-10-09; added to this repo 2026-12-01).
+The decisions this plan defers to a design doc are recorded in [`mcp-server/README.md`](mcp-server/README.md#decisions-mcp_planmd-decide-in-the-design-doc).
 Reviewed once by Codex; its findings are already folded into the principles below.
 
 ## Why
