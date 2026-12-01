@@ -4,7 +4,8 @@
 ".pipeline" = "../timsim_flow.py:job"
 ".requests" = ["score"]
 
-bruker_reference = "/media/hd02/data/raw/dia/blanks/blanks-dia-PASEF/G241217_011_Slot2-2_1_16312.d"
+# timsTOF Pro 2 dia-PASEF blank, Zenodo 15740932 (CC-BY-4.0): python3 templates/fetch.py blank-diapasef-g241217
+bruker_reference = "../../templates/data/zenodo-15740932/G241217_011_Slot2-2_1_16312.d"
 proteome_spec    = "hela_proteome.toml"
 mods             = "mods_basic.toml"
 design_spec      = "design_hela.toml"

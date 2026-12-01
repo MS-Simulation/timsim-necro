@@ -42,7 +42,11 @@ intensity model).
 ```bash
 make predict-deps         # necroflow + timsim-predict → pepdl → mscorepy   (the lean prediction stack)
 make rust-bins            # cargo install timsim-cli from git (crates.io deps only, no rustims)
+python3 templates/fetch.py   # public templates (blank .d, FASTAs, Thermo/SCIEX) into templates/data/
 ```
+
+Every template and input comes from a public deposit (Zenodo 15740932, PRIDE PXD070049), and each is
+sha256-pinned in `templates/manifest.toml`; [`DATASETS.md`](DATASETS.md) lists them all.
 
 **Two things the flow needs from you, and both are easy to miss.**
 
@@ -218,13 +222,18 @@ flow/configs/           run configs (design*.toml, hela*.toml, hye.toml, sciex.t
                         job_example.toml) — and the working directory the flow's defaults expect
 golden/                 the regression gate — a frozen 60-protein run scored two ways (sim realism +
                         tool benchmark) against its own answer key; `golden/run.sh`, see golden/README.md
+templates/              public templates: manifest.toml (accession + sha256 per file), fetch.py, vendored/
+                        small inputs; fetched data lands in templates/data/ (gitignored). See DATASETS.md
+mcp-server/             timsim-mcp: request a dataset by intent from validated presets (MCP_PLAN.md)
 ramp/                   the complexity-ramp driver (ramp.py) + its committed results (ramp/results/)
 docs/v2-design/         the v2 design record: spec, plan, render + MS2 designs, and their codex reviews
 requirements.txt        the lean Python dependency surface (necroflow + timsim-predict + timsim-eval)
 Makefile                predict-deps / rust-bins / setup
 
 PORTING_ROADMAP.md      what of v1 to port, what to drop, and why — the tiering that drives the rest
-REALISM_PLAN.md         P0   — the noise model (A1 / A2) + spike-into-real
+REALISM_PLAN.md         P0   — the noise model (A1 / A2) + spike-into-real, and the claim-dependent validity matrix
+MCP_PLAN.md             the timsim MCP server design (implemented in mcp-server/)
+DATASETS.md             every external dataset used, with accession, licence and verification
 HYE_QUANT.md            P0.2 — HYE quant + fold-change eval
 PHOSPHO_FLR.md          P1.3 — phospho site-localization + FLR
 RAMP.md                 P1.4 — the complexity ramp and the FDP-vs-density curve

@@ -2,12 +2,14 @@
 # Three organism-tagged sources; the design (design.toml) mixes them at two dilutions (A/B) so the
 # expected per-organism log2 fold-changes are known: HUMAN 1:1 (0), YEAST 0.30→0.20 (−0.585),
 # ECOLI 0.05→0.15 (+1.585). See HYE_QUANT.md.
+# The FASTAs are Zenodo 15740932 fasta.zip (CC-BY-4.0); fetch them with
+#   python3 templates/fetch.py hye-proteome          (into templates/data/, paths below are relative to this file)
 [[source]]
-path = "/media/hd02/data/fasta/HYE/HUMAN.fasta"
+path = "../../templates/data/zenodo-15740932/fasta/hye/HUMAN.fasta"
 organism = "HUMAN"
 [[source]]
-path = "/media/hd02/data/fasta/HYE/YEAST.fasta"
+path = "../../templates/data/zenodo-15740932/fasta/hye/YEAST.fasta"
 organism = "YEAST"
 [[source]]
-path = "/media/hd02/data/fasta/HYE/ECOLI.fasta"
+path = "../../templates/data/zenodo-15740932/fasta/hye/ECOLI.fasta"
 organism = "ECOLI"
