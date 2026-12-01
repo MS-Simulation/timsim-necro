@@ -185,3 +185,73 @@ def test_only_one_job_runs_at_a_time(make_service, monkeypatch):
         time.sleep(0.05)
     assert not seen_both
     assert state(svc, j1) == "succeeded" and state(svc, j2) == "succeeded"
+
+
+# -- regressions for the Codex review of PR #21 -------------------------------------------------------------
+
+def test_restart_without_run_permission_does_not_dispatch(make_service):
+    a = make_service()                         # allowed to run, but no supervisor: the job stays queued
+    jid = submit(a)
+    b = make_service(start=True, allow_run=False)
+    time.sleep(1.0)
+    assert state(b, jid) == "queued"
+    assert not b.store.get(jid)["worker_pid"]
+
+
+def test_survivors_of_a_dead_runner_are_killed_before_release(make_service, monkeypatch):
+    monkeypatch.setenv("FAKE_NF_MODE", "sleep")
+    svc = make_service(start=True)
+    jid = submit(svc)
+    wait_for(lambda: state(svc, jid) == "running")
+    job_dir = Path(svc.store.get(jid)["job_dir"])
+    gc_pid = int(wait_for(lambda: (job_dir / "grandchild.pid").exists() and
+                          (job_dir / "grandchild.pid").read_text()))
+    os.kill(svc.store.get(jid)["worker_pid"], signal.SIGKILL)   # only the runner dies (e.g. OOM kill)
+    wait_for(lambda: state(svc, jid) == "interrupted")
+    assert service_mod.group_members(svc.store.get(jid)["worker_pid"]) == []
+    assert not Path(f"/proc/{gc_pid}").exists() or \
+        Path(f"/proc/{gc_pid}/stat").read_text().split(") ")[1].startswith("Z")
+
+
+def test_crash_after_launch_intent_adopts_the_worker(make_service, monkeypatch):
+    monkeypatch.setenv("FAKE_NF_MODE", "sleep")
+    monkeypatch.setenv("FAKE_NF_SLEEP", "1.0")
+    a = make_service(start=True)
+    jid = submit(a)
+    wait_for(lambda: state(a, jid) == "running" and (Path(a.store.get(jid)["job_dir"]) / "worker.json").exists())
+    a._stop.set()
+    a._thread.join(timeout=5)
+    a.store.update(jid, worker_pid=None, worker_start_ticks=None)   # as if we died right after Popen
+    b = make_service(start=True)
+    wait_for(lambda: state(b, jid) == "succeeded")
+    assert b.store.get(jid)["worker_pid"] is not None
+
+
+def test_launch_intent_without_a_worker_is_interrupted_not_relaunched(make_service, monkeypatch):
+    svc = make_service()
+    jid = submit(svc)
+    svc.store.transition(jid, ("queued",), "running", started=time.time() - 3600, launch_token="t")
+    svc.tick()
+    job = svc.store.get(jid)
+    assert job["state"] == "interrupted" and "never started" in job["exit_reason"]
+
+
+def test_a_second_runner_on_the_same_job_exits_untouched(make_service, monkeypatch):
+    monkeypatch.setenv("FAKE_NF_MODE", "sleep")
+    svc = make_service(start=True)
+    jid = submit(svc)
+    wait_for(lambda: state(svc, jid) == "running" and (Path(svc.store.get(jid)["job_dir"]) / "worker.json").exists())
+    d = Path(svc.store.get(jid)["job_dir"])
+    import subprocess, sys
+    r = subprocess.run([sys.executable, "-m", "timsim_mcp.runner", str(d), "other"], capture_output=True, text=True)
+    assert r.returncode == 75
+    assert json.loads((d / "worker.json").read_text())["token"] != "other"
+
+
+def test_node_store_filesystem_is_checked(make_service, tmp_path, monkeypatch):
+    svc = make_service()
+    nodes = svc.cfg.nodes_dir
+    monkeypatch.setattr(svc, "filesystems", lambda: [svc.cfg.state_dir, nodes])
+    monkeypatch.setattr(service_mod, "disk_free", lambda p: 0 if p == nodes else 10**15)
+    with pytest.raises(ServiceError, match=f"not enough disk on {nodes}"):
+        submit(svc)

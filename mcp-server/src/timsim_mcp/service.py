@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from . import __version__
@@ -51,6 +52,26 @@ def alive(pid: int | None, ticks: int | None) -> bool:
     return pid is not None and ticks is not None and proc_start_ticks(pid) == ticks
 
 
+def group_members(pgid: int | None) -> list[int]:
+    """Live processes of the worker's process group. The runner is started with start_new_session, so it
+    leads a session and group whose IDs equal its PID; requiring both IDs to match keeps an unrelated
+    group from being targeted after PID reuse. Zombies are excluded."""
+    if not pgid:
+        return []
+    out = []
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            stat = (d / "stat").read_text()
+        except OSError:
+            continue
+        f = stat[stat.rfind(")") + 2:].split()
+        if f[0] != "Z" and int(f[2]) == pgid and int(f[3]) == pgid:
+            out.append(int(d.name))
+    return out
+
+
 def mem_available() -> int:
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -66,6 +87,9 @@ def disk_free(path: Path) -> int:
     return shutil.disk_usage(path).free
 
 
+LAUNCH_GRACE_S = 30.0
+
+
 class Service:
     def __init__(self, cfg: ServerConfig):
         self.cfg = cfg
@@ -79,6 +103,28 @@ class Service:
         self._thread: threading.Thread | None = None
         self._tick_lock = threading.Lock()
         self.reconcile()
+
+    def filesystems(self) -> list[Path]:
+        """Every filesystem a job writes to: the job directories and necroflow's node store, which holds
+        the large outputs (results are links into it). One entry per device."""
+        seen, out = set(), []
+        for p in (self.cfg.state_dir, self.cfg.nodes_dir):
+            p.mkdir(parents=True, exist_ok=True)
+            dev = p.stat().st_dev
+            if dev not in seen:
+                seen.add(dev)
+                out.append(p)
+        return out
+
+    def disk_shortfall(self, others_reserved: int, need: int) -> str | None:
+        """Why `need` more bytes do not fit on some job filesystem above the reserve, or None if they do."""
+        for fs in self.filesystems():
+            free = disk_free(fs)
+            if free - others_reserved - need < self.cfg.disk_reserve_bytes:
+                return (f"not enough disk on {fs}: {free / 1024**3:.1f} GB free, {others_reserved / 1024**3:.1f} GB "
+                        f"reserved by active jobs, this job needs {need / 1024**3:.1f} GB, and "
+                        f"{self.cfg.disk_reserve_bytes / 1024**3:.1f} GB must stay free")
+        return None
 
     # -- discovery ----------------------------------------------------------------------------------------
 
@@ -113,7 +159,7 @@ class Service:
             "platforms_with_presets": sorted({p.platform for p in self.presets.values()}),
             "presets": presets,
             "resources": {
-                "disk_free_gb": round(disk_free(self.cfg.state_dir) / 1024**3, 1),
+                "disk_free_gb": {str(fs): round(disk_free(fs) / 1024**3, 1) for fs in self.filesystems()},
                 "disk_reserve_gb": round(self.cfg.disk_reserve_bytes / 1024**3, 1),
                 "ram_available_gb": round(mem_available() / 1024**3, 1),
                 "concurrent_jobs": 1,
@@ -197,12 +243,9 @@ class Service:
             if n_queued >= self.cfg.max_queued:
                 raise ServiceError(f"queue full ({n_queued} queued, max {self.cfg.max_queued}); "
                                    f"retry after {RETRY_QUEUED_S * 4}s")
-            free = disk_free(self.cfg.state_dir)
-            if free - reserved - need < self.cfg.disk_reserve_bytes:
-                raise ServiceError(
-                    f"not enough disk: {free / 1024**3:.1f} GB free, {reserved / 1024**3:.1f} GB reserved by "
-                    f"active jobs, this job needs {need / 1024**3:.1f} GB, and "
-                    f"{self.cfg.disk_reserve_bytes / 1024**3:.1f} GB must stay free")
+            short = self.disk_shortfall(reserved, need)
+            if short:
+                raise ServiceError(short)
             job = self.store.insert_job(c, idempotency_key=idempotency_key, plan_token=plan_token,
                                         preset_id=plan["preset_id"], replicates=plan["replicates"],
                                         reserved_disk=need, reserved_ram=int(plan["reserved_ram"]),
@@ -273,93 +316,139 @@ class Service:
             for jid, ch in list(self._children.items()):
                 if ch.poll() is not None:          # reap our children so they don't linger as zombies
                     self._children.pop(jid, None)
-            running = self.store.list(states=("running",), limit=100)
-            for job in running:
+            for job in self.store.list(states=("running",), limit=100):
                 self._check_running(job)
             if not self.store.list(states=("running",), limit=1):
                 self._dispatch_next()
 
+    def _finish(self, job: dict, state: str, **fields) -> None:
+        """Make a running job terminal, but only once its whole process group is gone: a job whose
+        descendants still run keeps its reservation and blocks the next dispatch."""
+        survivors = group_members(job["worker_pid"])
+        if survivors:
+            now = time.time()
+            if job["kill_sent"] is None:
+                self._killpg(job, signal.SIGTERM)
+                self.store.update(job["id"], kill_sent=now,
+                                  note=f"worker gone; terminating {len(survivors)} surviving process(es)")
+            elif now - job["kill_sent"] > self.cfg.kill_grace_s:
+                self._killpg(job, signal.SIGKILL)
+            return
+        self.store.transition(job["id"], ("running",), state, **fields)
+
     def _check_running(self, job: dict) -> None:
         d = Path(job["job_dir"])
+        if job["worker_pid"] is None:
+            # Launch intent is recorded before the worker starts; the worker records its identity first thing.
+            try:
+                w = json.loads((d / "worker.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                w = None
+            if w and w.get("token") == job["launch_token"]:
+                self.store.update(job["id"], worker_pid=w["pid"], worker_start_ticks=w["ticks"])
+                job = self.store.get(job["id"])
+            elif time.time() - (job["started"] or 0) < LAUNCH_GRACE_S:
+                return
+            else:
+                self.store.transition(job["id"], ("running",), "interrupted",
+                                      exit_reason="the worker never started (server stopped during launch); "
+                                                  "resubmit to run it")
+                return
         ex = d / "exit.json"
+        res = None
         if ex.exists():
             res = json.loads(ex.read_text(encoding="utf-8"))
+            if res.get("token") != job["launch_token"]:
+                res = None                         # a record from an earlier launch of this directory
+        if res is not None:
             state = res["status"] if res["status"] in TERMINAL else "failed"
-            if job["cancel_requested"]:
-                state = "cancelled" if state != "succeeded" else state
-            self.store.transition(job["id"], ("running",), state, exit_code=res.get("exit_code"),
-                                  exit_reason=res.get("reason", ""),
-                                  artifacts_json=json.dumps(res.get("artifacts", [])))
+            if job["cancel_requested"] and state != "succeeded":
+                state = "cancelled"
+            self._finish(job, state, exit_code=res.get("exit_code"), exit_reason=res.get("reason", ""),
+                         artifacts_json=json.dumps(res.get("artifacts", [])))
             return
         if not alive(job["worker_pid"], job["worker_start_ticks"]):
             if job["cancel_requested"]:
-                self.store.transition(job["id"], ("running",), "cancelled", exit_reason="killed on cancel")
+                self._finish(job, "cancelled", exit_reason="killed on cancel")
             else:
-                self.store.transition(job["id"], ("running",), "interrupted",
-                                      exit_reason="worker vanished without an exit record (crash or reboot); "
-                                                  "partial outputs kept in staging/; resubmit to resume from "
-                                                  "the cache")
+                self._finish(job, "interrupted",
+                             exit_reason="worker vanished without an exit record (crash, OOM kill or reboot); "
+                                         "partial outputs kept in staging/; resubmit to resume from the cache")
             return
         # Still running: enforce cancel escalation and the disk reserve.
         if job["cancel_requested"]:
             if job["kill_sent"] is None and time.time() - job["cancel_requested"] > self.cfg.kill_grace_s:
-                self._signal(job, signal.SIGKILL)
+                self._killpg(job, signal.SIGKILL)
                 self.store.update(job["id"], kill_sent=time.time())
             return
-        free = disk_free(self.cfg.state_dir)
-        if free < self.cfg.disk_reserve_bytes:
-            self.store.update(job["id"], note=f"stopped: free disk {free / 1024**3:.1f} GB fell below the "
-                                              f"{self.cfg.disk_reserve_bytes / 1024**3:.1f} GB reserve")
-            self._request_cancel(job)
+        for fs in self.filesystems():
+            free = disk_free(fs)
+            if free < self.cfg.disk_reserve_bytes:
+                self.store.update(job["id"], note=f"stopped: free disk on {fs} ({free / 1024**3:.1f} GB) fell below "
+                                                  f"the {self.cfg.disk_reserve_bytes / 1024**3:.1f} GB reserve")
+                self._request_cancel(job)
+                return
 
     def _dispatch_next(self) -> None:
+        if not self.cfg.allow_run:
+            return          # a server started without run permission never starts work, even work queued earlier
         queued = [j for j in reversed(self.store.list(states=("queued",), limit=10_000)) if j["prepared"]]
         if not queued:
             return
         job = queued[0]                     # oldest first
-        free = disk_free(self.cfg.state_dir)
+        got = self.store.get_plan(job["plan_token"])
+        if got is not None and got[0].get("include_search") and not self.cfg.allow_search:
+            self.store.update(job["id"], note="waiting: this job includes search, and the server was started "
+                                              "without --allow-search")
+            return
         with self.store.tx() as c:
             _, reserved, _ = self.store.active_reservations(c)
-        others = reserved - job["reserved_disk"]
-        if free - others - job["reserved_disk"] < self.cfg.disk_reserve_bytes:
-            self.store.update(job["id"], note="waiting: not enough free disk at dispatch")
+        short = self.disk_shortfall(reserved - job["reserved_disk"], job["reserved_disk"])
+        if short:
+            self.store.update(job["id"], note="waiting: " + short)
             return
         if mem_available() < job["reserved_ram"]:
             self.store.update(job["id"], note="waiting: not enough available RAM at dispatch")
             return
         d = Path(job["job_dir"])
-        for stale in ("exit.json", "heartbeat"):
+        for stale in ("exit.json", "heartbeat", "worker.json"):
             (d / stale).unlink(missing_ok=True)
+        token = uuid.uuid4().hex
+        # Durable launch intent first: if we die after Popen, restart finds a running job with this token and
+        # adopts the worker through worker.json instead of launching a second one.
+        if not self.store.transition(job["id"], ("queued",), "running", started=time.time(), launch_token=token,
+                                     worker_pid=None, worker_start_ticks=None, kill_sent=None, note=None):
+            return                          # cancelled between our read and now
         log = open(d / "runner.log", "ab")
         try:
-            ch = subprocess.Popen([sys.executable, "-m", "timsim_mcp.runner", str(d)], cwd=d,
+            ch = subprocess.Popen([sys.executable, "-m", "timsim_mcp.runner", str(d), token], cwd=d,
                                   stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
                                   env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+        except OSError as e:
+            self.store.transition(job["id"], ("running",), "failed", exit_reason=f"could not start worker: {e}")
+            return
         finally:
             log.close()
+        self._children[job["id"]] = ch
         ticks = None
-        for _ in range(50):
+        for _ in range(100):
             ticks = proc_start_ticks(ch.pid)
             if ticks is not None:
                 break
             time.sleep(0.01)
-        if not self.store.transition(job["id"], ("queued",), "running", started=time.time(), worker_pid=ch.pid,
-                                     worker_start_ticks=ticks, note=None):
-            os.killpg(ch.pid, signal.SIGKILL)      # cancelled between our read and the launch
-            ch.wait()
-            return
-        self._children[job["id"]] = ch
+        self.store.update(job["id"], worker_pid=ch.pid, worker_start_ticks=ticks)
 
-    def _signal(self, job: dict, sig: int) -> None:
-        if alive(job["worker_pid"], job["worker_start_ticks"]):
+    def _killpg(self, job: dict, sig: int) -> None:
+        """Signal the worker's whole process group, whether or not its leader is still alive."""
+        if group_members(job["worker_pid"]):
             try:
-                os.killpg(job["worker_pid"], sig)   # the runner leads its own process group
+                os.killpg(job["worker_pid"], sig)
             except ProcessLookupError:
                 pass
 
     def _request_cancel(self, job: dict) -> None:
         self.store.update(job["id"], cancel_requested=time.time())
-        self._signal(job, signal.SIGTERM)
+        self._killpg(job, signal.SIGTERM)
 
     # -- client operations ------------------------------------------------------------------------------
 

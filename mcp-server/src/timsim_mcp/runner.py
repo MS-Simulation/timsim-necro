@@ -15,6 +15,7 @@ content-addressed, so a re-submitted plan reuses every stage that finished.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -91,9 +92,24 @@ def verify(job: dict, job_dir: Path) -> tuple[bool, str, list[dict]]:
     return True, "", artifacts
 
 
+def _own_start_ticks() -> int:
+    stat = Path("/proc/self/stat").read_text()
+    return int(stat[stat.rfind(")") + 2:].split()[19])
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     job_dir = Path(argv[0]).resolve()
+    token = argv[1] if len(argv) > 1 else ""
+    # Fence: one worker per job directory, ever at a time. A second launch exits before touching anything.
+    lock = open(job_dir / "worker.lock", "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("another worker holds this job directory; exiting", file=sys.stderr)
+        return 75
+    # Identity first, so a server that restarts mid-launch can adopt this worker.
+    atomic_write_json(job_dir / "worker.json", {"pid": os.getpid(), "ticks": _own_start_ticks(), "token": token})
     job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
     hb = job_dir / "heartbeat"
     stop = threading.Event()
@@ -108,7 +124,8 @@ def main(argv: list[str] | None = None) -> int:
            str(job_dir / "staging"), *job.get("run_args", []), *job["tomls"]]
     terminated = {"sig": None}
     with open(job_dir / "necroflow.log", "ab") as log:
-        child = subprocess.Popen(cmd, cwd=job_dir, env=child_env(job), stdout=log, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(cmd, cwd=job_dir, env=child_env(job), stdout=log, stderr=subprocess.STDOUT,
+                                 pass_fds=())   # the lock stays with this process only
 
         def on_term(signum, _frame):
             terminated["sig"] = signum
@@ -120,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, on_term)
         signal.signal(signal.SIGINT, on_term)
         code = child.wait()
-    result = {"exit_code": code, "finished": time.time(), "artifacts": []}
+    result = {"exit_code": code, "finished": time.time(), "artifacts": [], "token": token}
     if terminated["sig"] is not None:
         result.update(status="cancelled", reason=f"terminated by signal {terminated['sig']}")
     elif code != 0:

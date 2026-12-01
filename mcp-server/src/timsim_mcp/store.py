@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished REAL,
     worker_pid INTEGER,
     worker_start_ticks INTEGER,
+    launch_token TEXT,
     cancel_requested REAL,
     kill_sent REAL,
     exit_code INTEGER,
@@ -66,6 +67,9 @@ class Store:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.executescript(SCHEMA)
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(jobs)")}
+            if "launch_token" not in cols:
+                self._conn.execute("ALTER TABLE jobs ADD COLUMN launch_token TEXT")
 
     def close(self):
         with self._lock:
