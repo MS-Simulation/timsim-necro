@@ -129,7 +129,7 @@ is the old template API and will not import the flow, so install from `requireme
   correct PSMs, FDP 0.17%.
 - **SCIEX mzML** (`--sciex`) — **lean v2**: the same feature-space chain → `timsim-render-sciex`, which
   projects onto a **synthesised SWATH schedule** and writes open **mzML** via `timsim-core` (mzdata) — no
-  `.wiff`, no `sciexwiff`/`sciex-io` (legally clean). Co-emits the answer key; with `--search-fasta` the
+  `.wiff`, no `sciexwiff`/`sciex-io` (no vendor writer needed). Co-emits the answer key; with `--search-fasta` the
   DAG appends `search_sciex` (DiaNN reads open mzML natively) + `score_sciex`, so SCIEX closes
   structure → render → search → score like the others. Verified end-to-end (fresh sim through necro):
   84.4% detectable recall, FDP 0.81%, monotonic ladder — on par with Thermo. (Native `.wiff` output is a
@@ -137,8 +137,8 @@ is the old template API and will not import the flow, so install from `requireme
 
 **Thermo, Bruker DIA, Bruker DDA, and SCIEX all close structure → render → search → score** on small,
 independently-versioned federated repos — zero imspy, zero rustims. The one remaining v1 cord is the
-**native SCIEX `.wiff`** writer (a rustims-local satellite by design, since `sciexwiff` is legal-held; the
-open **mzML** SCIEX path is fully lean).
+**native SCIEX `.wiff`** writer (a rustims-local satellite; `sciexwiff` has been cleared by legal and is no
+longer held, so bringing it in is now an engineering task — the open **mzML** SCIEX path is fully lean).
 
 ## Realism: noise and spike-into-real
 

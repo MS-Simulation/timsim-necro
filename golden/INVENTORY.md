@@ -63,8 +63,8 @@ dev-box-specific. Goal: pick ONE real anchor per instrument + the proteome, so t
    (`render_db_to_mzml`) for open mzML. BUT both are wired to the **v1 world** — `render_db_to_mzml` reads a
    `synthetic_data.db`; `write_sciex_wiff` is a PyO3 method v1 `timsim` calls. Neither is driven by the lean
    v2 **parquet** feature space via a `timsim-cli` binary, so the DAG's `render_sciex` still uses v1 `timsim`
-   (imspy). `sciexwiff` is **legal-held/private** (like `sciex-io`), so native `.wiff` must stay
-   rustims-local; the open **mzML** path has no such constraint.
+   (imspy). `sciexwiff` was legal-held (like `sciex-io`) and has since been **cleared by legal**, so native
+   `.wiff` no longer has to stay rustims-local for legal reasons; the open **mzML** path never had that constraint.
    → **DONE (mzML path):** `timsim-render-sciex` built + wired into the DAG (`--sciex`) — parquet feature
    space → synthesised SWATH schedule → open mzML via `timsim-core` (mzdata), no `.wiff`/`sciexwiff`.
    Verified fresh e2e through necro: 84.4% detectable recall, FDP 0.81% (on par with Thermo). Native

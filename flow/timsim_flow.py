@@ -1284,7 +1284,8 @@ def render_dda(
 # The imspy-free counterpart of the v1 `timsim` build-from-`.wiff`: it reuses the SAME
 # frag_input → fragments → spectra feature-space nodes as the Thermo/Bruker paths, then projects the
 # instrument-independent spectra onto a SYNTHESISED SWATH schedule and writes open mzML — no `.wiff`, no
-# `sciexwiff`/`sciex-io` (legally clean; native `.wiff` is a separate rustims-local satellite).
+# `sciexwiff`/`sciex-io` (no vendor writer; native `.wiff` is a separate rustims-local satellite, and
+# `sciexwiff` is no longer legal-held).
 
 
 @_recipe(
